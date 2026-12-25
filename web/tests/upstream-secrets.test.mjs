@@ -90,6 +90,14 @@ test('per-model reasoning compatibility survives editing and save without affect
     const protocol=[...document.querySelectorAll('label')].find(n=>n.textContent.startsWith('接口格式')).querySelector('select');
     await app.act(async()=>{protocol.value='anthropic';protocol.dispatchEvent(new Event('change',{bubbles:true}));});
     assert(controls().every(n=>n.disabled));
+    const cache=[...document.querySelectorAll('label')].find(n=>n.textContent.startsWith('提示缓存')).querySelector('select');
+    await app.act(async()=>{cache.value='anthropic-explicit';cache.dispatchEvent(new Event('change',{bubbles:true}));});
+    assert(!document.body.textContent.includes('尾部预留'));
+    assert(document.body.textContent.includes('动态上下文优化'));
+    const modes=[...document.querySelectorAll('label')].filter(n=>n.textContent.startsWith('reasoning_effort 转换')).map(n=>n.querySelector('select'));
+    assert.deepEqual(modes.map(n=>n.value),['off','off']);
+    await app.act(async()=>{modes[0].value='adaptive';modes[0].dispatchEvent(new Event('change',{bubbles:true}));});
+    assert.deepEqual(upstreamsForSave(app.current,null)[0].models.map(n=>n.reasoning_effort_conversion || 'off'),['adaptive','off']);
     assert.deepEqual(app.current[0].models.map(n=>n.reasoning_content_compat),['on','off']);
     await app.act(async()=>{protocol.value='openai';protocol.dispatchEvent(new Event('change',{bubbles:true}));});
     assert(controls().every(n=>!n.disabled));

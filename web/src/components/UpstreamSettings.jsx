@@ -53,7 +53,6 @@ export function UpstreamSettings({upstreams,modelIds=[],assignments={},onChange,
             <option value="host-data">宿主数据兼容（Orbis 标识）</option>
             <option value="late-system">动态上下文优化（宿主数据及聊天中途 system）</option>
           </select><small>优化模式将紧邻用户消息的中途 system 作为用户上下文传递，不再具有原生系统指令权限；顶部系统指令仍保留。</small></label>
-          {upstream.prompt_cache==="anthropic-explicit" && <label className="settings-field"><span>明确断点尾部预留 Token</span><input type="number" min="0" max="100000" step="1" value={upstream.anthropic_cache_tail_tokens ?? 4000} onChange={event=>edit(upstream.id,{anthropic_cache_tail_tokens:event.target.value===""?4000:Math.max(0,Math.min(100000,Math.trunc(Number(event.target.value))))})} /><small>默认 4000；这是断点预留量，不是世界书或上下文长度上限。</small></label>}
         </>}
         <label className="settings-field"><span>默认模型名（仅单上游时使用）</span><input value={upstream.default_model || ""} onChange={event=>edit(upstream.id,{default_model:event.target.value})} /></label>
       </details>
@@ -75,6 +74,20 @@ export function UpstreamSettings({upstreams,modelIds=[],assignments={},onChange,
           <option value="auto">自动（识别 DeepSeek）</option><option value="on">开启（此模型要求 reasoning_content）</option><option value="off">关闭补空</option></select></label>
         <p className="model-connection-help">仅用于 Chat Completions：优先恢复已缓存原文；工具请求或历史含工具调用时，为缺失字段补空。中转隐藏模型名时可手动开启。这不是思考开关，也不能恢复已丢失的推理；关闭只停止补空。请在工具轮次结束后调整，修改设置会切换缓存命名空间。</p>
         </details>
+        {upstream.protocol === "anthropic" && <details><summary>推理强度转换</summary>
+          <label className="settings-field"><span>reasoning_effort 转换</span><select value={model.reasoning_effort_conversion || "off"} onChange={event=>editModel(upstream,index,{reasoning_effort_conversion:event.target.value})}>
+            <option value="off">沿用现有 Claude 兼容策略（默认）</option>
+            <option value="manual">固定预算（Manual）</option>
+            <option value="proportional">比例预算（Proportional）</option>
+            <option value="adaptive">自适应（Adaptive）</option>
+          </select></label>
+          <p className="model-connection-help" aria-live="polite">{({
+            manual:"low / medium / high 分别分配 1024 / 4096 / 8192 个思考 token。输出上限需大于所选预算。",
+            proportional:"按输出上限的 20% / 50% / 80% 分配，最低 1024。输出上限不超过 1024 时跳过。",
+            adaptive:"将 low / medium / high 传给 output_config.effort，由模型决定思考用量。"
+          })[model.reasoning_effort_conversion] || "默认保留现有 Claude 聊天思考参数和可见摘要策略。"}</p>
+          <p className="model-connection-help">仅影响 OpenAI Chat Completions。选择转换模式会替代 Claude 默认思考策略。客户端明确设置的 thinking 优先，未提供 reasoning_effort 时不自动开启思考。</p>
+        </details>}
         {[assignments.embedding,assignments.reranker].includes(model.id)&&<p className="model-connection-help">用于{assignments.embedding===model.id?'向量':'重排'}，不出现在聊天模型列表中。</p>}
         <details><summary>向量选项</summary>
           <label className="settings-field"><span>向量维度（可留空自动读取）</span><input type="number" min="1" max="65536" value={model.dimension || ""} onChange={event=>editModel(upstream,index,{dimension:Number(event.target.value) || null})} /></label>

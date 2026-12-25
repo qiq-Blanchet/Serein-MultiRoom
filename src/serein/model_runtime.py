@@ -134,6 +134,9 @@ def anthropic_chat_defaults(model, payload):
     """
     if model.get('protocol') != 'anthropic':
         return payload
+    # An explicit per-model effort mapping replaces the Claude chat defaults.
+    if model.get('reasoning_effort_conversion') in ('manual', 'proportional', 'adaptive'):
+        return payload
     family = _claude_thinking_family(model)
     if family is None:
         return payload
@@ -193,17 +196,73 @@ def anthropic_chat_defaults(model, payload):
     return result
 
 
-def request_for(model, payload, *, window_id='', go_session_id=None):
+def _thinking_from_effort(model, payload, converted):
+    """Opt-in Chat Completions mapping, with caller-supplied thinking taking priority."""
+    mode = model.get('reasoning_effort_conversion', 'off')
+    if mode not in ('manual', 'proportional', 'adaptive'):
+        return
+    if 'thinking' in payload or 'thinking' in converted or 'reasoning_effort' not in payload:
+        return
+    # Keep the requested output limit, sampling controls and tool choices intact.
+    effort = payload['reasoning_effort']
+    if mode == 'adaptive' and 'effort' in converted.get('output_config', {}):
+        effort = converted['output_config']['effort']
+    limit = converted['max_tokens']
+    budget = None
+    reason = None
+    if effort not in ('low', 'medium', 'high'):
+        reason = 'unsupported_effort'
+    elif mode == 'manual':
+        budget = {'low': 1024, 'medium': 4096, 'high': 8192}[effort]
+    elif mode == 'proportional':
+        percent = {'low': 20, 'medium': 50, 'high': 80}[effort]
+        budget = max(1024, limit * percent // 100)
+    if budget is not None and limit <= budget:
+        reason = 'insufficient_max_tokens'
+    elif converted.get('tool_choice', {}).get('type') in ('any', 'tool'):
+        reason = 'forced_tool_choice'
+    elif (payload.get('temperature') is not None and
+          (type(payload['temperature']) not in (int, float) or payload['temperature'] != 1)):
+        reason = 'incompatible_temperature'
+    elif payload.get('top_k') is not None:
+        reason = 'incompatible_top_k'
+    elif (payload.get('top_p') is not None and
+          (type(payload['top_p']) not in (int, float) or not 0.95 <= payload['top_p'] <= 1)):
+        reason = 'incompatible_top_p'
+    elif converted['messages'] and converted['messages'][-1].get('role') == 'assistant':
+        reason = 'assistant_prefill'
+    if reason:
+        logger.warning('Gateway skipped reasoning_effort conversion | reason=%s', reason)
+        return
+    if mode == 'adaptive':
+        converted['thinking'] = {'type': 'adaptive'}
+        converted.setdefault('output_config', {})['effort'] = effort
+    else:
+        converted['thinking'] = {'type': 'enabled', 'budget_tokens': budget}
+
+
+def request_for(model, payload, *, window_id='', go_session_id=None, responses=False, map_reasoning_effort=False):
     adapter = ClientContext()
     payload = {**payload, 'model': model['model']}
     payload.pop('reasoning_content_compat', None)
-    payload, _ = deepseek_tool_reasoning_compat(model, payload, window_id=window_id)
+    if not responses:
+        payload, _ = deepseek_tool_reasoning_compat(model, payload, window_id=window_id)
     if model.get('protocol') == 'anthropic':
+        # The adapter gives explicit max_tokens and max_completion_tokens priority.
+        adapter.gateway_cfg['anthropic_max_tokens'] = model.get('anthropic_max_tokens')
         if isinstance(payload.get('thinking'), dict):
             payload['_serein_anthropic_thinking'] = payload['thinking']
         converted = adapter._anthropic_payload_for_upstream(payload, {'upstream': model, 'upstream_model': model['model']})
         if isinstance(payload.get('output_config'), dict):
             converted['output_config'] = deepcopy(payload['output_config'])
+        if map_reasoning_effort and not responses:
+            _thinking_from_effort(model, payload, converted)
+        # Official Haiku 5.5 rejects sampling controls. Keep legacy models and
+        # proxy capabilities unchanged instead of guessing from model prefixes.
+        if ((urlsplit(str(model.get('base_url') or '')).hostname or '').lower() == 'api.anthropic.com'
+                and model['model'] == 'claude-haiku-5-5'):
+            for field in ('temperature', 'top_p', 'top_k'):
+                converted.pop(field, None)
         if isinstance(payload.get('reasoning'), dict) and (
                 'deepseek' in str(model.get('base_url') or '').lower()
                 or 'deepseek' in str(model.get('model') or '').lower()):
@@ -225,13 +284,13 @@ def request_for(model, payload, *, window_id='', go_session_id=None):
         payload.setdefault('prompt_cache_key', window_id)
         if model.get('prompt_cache_retention'):
             payload.setdefault('prompt_cache_retention', model['prompt_cache_retention'])
-    if model.get('prompt_cache') == 'anthropic':
+    if not responses and model.get('prompt_cache') == 'anthropic':
         payload.setdefault('cache_control', adapter._anthropic_cache_control(model))
     headers = {'Authorization': 'Bearer ' + model['api_key']} if model.get('api_key') else {}
     if model.get('opencode_go_session') and go_session_id and model['base_url'] == 'https://opencode.ai/inference/go/openai/v1':
         scope = model.get('upstream_id') or model['base_url']
         headers['x-opencode-session'] = 'ses_' + uuid5(NAMESPACE_URL, json.dumps([scope, go_session_id])).hex
-    return model['base_url'] + '/chat/completions', headers, payload
+    return model['base_url'] + ('/responses' if responses else '/chat/completions'), headers, payload
 
 
 def _usage_count(value):
@@ -284,8 +343,9 @@ def normalize_response(model, result):
             'usage': normalize_anthropic_usage(usage)}
 
 
-async def complete(model, payload, *, window_id='', go_session_id=None):
-    url, headers, body = request_for(model, {**payload, 'stream':False}, window_id=window_id, go_session_id=go_session_id)
+async def complete(model, payload, *, window_id='', go_session_id=None, responses=False, map_reasoning_effort=False):
+    url, headers, body = request_for(model, {**payload, 'stream':False}, window_id=window_id,
+                                     go_session_id=go_session_id, responses=responses, map_reasoning_effort=map_reasoning_effort)
     timeout=httpx.Timeout(model.get('request_timeout_seconds',120),connect=15,pool=15)
     started=monotonic()
     try:
@@ -293,7 +353,7 @@ async def complete(model, payload, *, window_id='', go_session_id=None):
             response = await client.post(url, headers=headers, json=body)
             if not response.is_success:
                 raise UpstreamError(response)
-            return normalize_response(model, response.json())
+            return response.json() if responses else normalize_response(model, response.json())
     except (httpx.TimeoutException,asyncio.CancelledError) as error:
         annotate_timeout(error,timeout,monotonic()-started)
         raise
@@ -346,7 +406,7 @@ class AnthropicStream:
         elif typ == 'thinking_delta' and block.get('type') == 'thinking':
             block['thinking'] = str(block.get('thinking') or '') + str(value.get('thinking') or '')
         elif typ == 'signature_delta' and block.get('type') == 'thinking':
-            block['signature'] = str(value.get('signature') or '')
+            block['signature'] = str(block.get('signature') or '') + str(value.get('signature') or '')
         elif typ == 'input_json_delta' and block.get('type') == 'tool_use':
             self.tool_input_json[index] = self.tool_input_json.get(index, '') + str(value.get('partial_json') or '')
 

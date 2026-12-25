@@ -253,7 +253,13 @@ def test_chat_proxy_signed_tool_continuation_end_to_end(tmp_path, monkeypatch, s
                 start = deepcopy(block)
                 if block['type'] == 'tool_use':
                     start['input'] = {}
+                if block['type'] == 'thinking':
+                    start.pop('signature')
                 events.append({'type': 'content_block_start', 'index': i, 'content_block': start})
+                if block['type'] == 'thinking':
+                    for part in ('signed-', 'first'):
+                        events.append({'type': 'content_block_delta', 'index': i, 'delta': {
+                            'type': 'signature_delta', 'signature': part}})
                 if block['type'] == 'tool_use':
                     events.append({'type': 'content_block_delta', 'index': i, 'delta': {
                         'type': 'input_json_delta', 'partial_json': json.dumps(block['input'])}})
@@ -286,6 +292,8 @@ def test_chat_proxy_signed_tool_continuation_end_to_end(tmp_path, monkeypatch, s
         assistant = ctx._build_stream_assistant_message(state)
     else:
         assistant = response.json()['choices'][0]['message']
+    assert assistant['reasoning_content'] == 'first'
+    assert assistant['reasoning_details'][0]['signature'] == 'signed-first'
     replay = replay_of(assistant)
     # A private client field must not override the verified replay.
     replay['_serein_anthropic_content'] = [{'type': 'text', 'text': 'untrusted'}]

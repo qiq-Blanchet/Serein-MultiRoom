@@ -104,7 +104,8 @@ def test_visible_stream_and_signature_roundtrip():
     events = [
         {'type':'content_block_start','index':0,'content_block':{'type':'thinking','thinking':'First '}},
         {'type':'content_block_delta','index':0,'delta':{'type':'thinking_delta','thinking':'second'}},
-        {'type':'content_block_delta','index':0,'delta':{'type':'signature_delta','signature':'signed'}},
+        {'type':'content_block_delta','index':0,'delta':{'type':'signature_delta','signature':'sig'}},
+        {'type':'content_block_delta','index':0,'delta':{'type':'signature_delta','signature':'ned'}},
         {'type':'content_block_start','index':1,'content_block':{'type':'text','text':'Answer'}},
     ]
     for event in events:
@@ -114,6 +115,7 @@ def test_visible_stream_and_signature_roundtrip():
         adapter._merge_stream_message_delta(state, delta)
     message = adapter._build_stream_assistant_message(state)
     assert message['reasoning_content'] == 'First second'
+    assert stream.native_content()[0]['signature'] == 'signed'
     assert message['reasoning_details'][0]['signature'] == 'signed'
     assert adapter._openai_message_to_anthropic_content(message)[0] == {
         'type':'thinking','thinking':'First second','signature':'signed'}
@@ -181,3 +183,35 @@ def test_stream_collects_provider_blocks_without_reordering():
         {'type':'text','text':'before tool'},
         {'type':'tool_use','id':'call','name':'lookup','input':{'q':'value'}},
     ]
+
+
+@pytest.mark.parametrize('mode, thinking', [
+    ('manual', {'type': 'enabled', 'budget_tokens': 4096}),
+    ('proportional', {'type': 'enabled', 'budget_tokens': 5000}),
+    ('adaptive', {'type': 'adaptive'}),
+])
+def test_selected_effort_mapping_precedes_claude_defaults(mode, thinking):
+    model = {**MODEL, 'reasoning_effort_conversion': mode}
+    payload = {**PAYLOAD, 'reasoning_effort': 'medium', 'max_tokens': 10000}
+    body = request_for(model, anthropic_chat_defaults(model, payload), map_reasoning_effort=True)[2]
+    assert body['thinking'] == thinking
+    if mode == 'adaptive':
+        assert body['output_config'] == {'effort': 'medium'}
+    payload['thinking'] = {'type': 'disabled'}
+    body = request_for(model, anthropic_chat_defaults(model, payload), map_reasoning_effort=True)[2]
+    assert body['thinking'] == {'type': 'disabled'}
+
+
+def test_off_keeps_existing_claude_defaults_and_haiku_sampling_guard():
+    assert wire({**MODEL, 'reasoning_effort_conversion': 'off'}) == wire()
+    haiku = {**MODEL, 'model': 'claude-haiku-5-5', 'base_url': 'https://api.anthropic.com/v1'}
+    body = wire(haiku, thinking={'type': 'disabled'}, temperature=0.5, top_p=0.9, top_k=3)
+    assert not {'temperature', 'top_p', 'top_k'} & body.keys()
+
+
+def test_responses_preserves_wire_without_chat_compatibility():
+    model = {**MODEL, 'protocol': 'openai', 'prompt_cache': 'anthropic'}
+    body = {'input': 'question', 'reasoning': {'effort': 'high'}}
+    url, _, outgoing = request_for(model, body, responses=True)
+    assert url.endswith('/responses')
+    assert outgoing == {**body, 'model': MODEL['model']}

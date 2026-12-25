@@ -40,6 +40,8 @@ class UpstreamPatch(BaseModel):
     writer_enabled: bool | None = None
     memory_enabled: bool | None = None
     operit_enabled: bool | None = None
+    context_trim_enabled: bool | None = Field(default=None, strict=True)
+    context_keep_turns: int | None = Field(default=None, strict=True, ge=1, le=200)
     _endpoint = field_validator('base_url')(api_base)
 
 
@@ -81,6 +83,7 @@ class TokenizerWindow(BaseModel):
 
 class ModelEntry(ModelConnection):
     reasoning_content_compat: Literal['auto', 'on', 'off'] = 'auto'
+    reasoning_effort_conversion: Literal['off', 'manual', 'proportional', 'adaptive'] = 'off'
     id: str = Field(min_length=1, max_length=100)
     label: str = Field(min_length=1, max_length=100)
     model: str = Field(min_length=1, max_length=200)
@@ -100,6 +103,7 @@ class ModelEntry(ModelConnection):
 class ModelRoute(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     reasoning_content_compat: Literal['auto', 'on', 'off'] = 'auto'
+    reasoning_effort_conversion: Literal['off', 'manual', 'proportional', 'adaptive'] = 'off'
     id: str = Field(min_length=1, max_length=200)
     upstream_model: str = Field(min_length=1, max_length=200)
     label: str = Field(default='', max_length=100)

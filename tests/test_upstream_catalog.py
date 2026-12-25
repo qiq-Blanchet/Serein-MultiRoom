@@ -26,6 +26,23 @@ def upstreams():
     ]
 
 
+def test_effort_mode_preserves_legacy_anthropic_settings(deployment):
+    settings,client=deployment
+    provider=upstreams()[1]
+    provider.update(anthropic_system_layout='late-system',anthropic_cache_tail_tokens=1234)
+    provider['models'][0]['reasoning_effort_conversion']='proportional'
+    saved=client.patch('/v1/settings',json={'upstreams':[provider]})
+    assert saved.status_code==200
+    assert saved.json()['upstream']['context_trim_enabled'] is False
+    assert saved.json()['upstream']['context_keep_turns']==20
+    model=task_model(settings.database,'chat',requested='b-smart')
+    assert model['reasoning_effort_conversion']=='proportional'
+    assert model['anthropic_system_layout']=='late-system'
+    assert model['anthropic_cache_tail_tokens']==1234
+    provider['models'][0]['reasoning_effort_conversion']='invalid'
+    assert client.patch('/v1/settings',json={'upstreams':[provider]}).status_code==422
+
+
 def test_aggregate_and_route_every_configured_upstream(deployment,monkeypatch):
     settings,client=deployment
     monkeypatch.setenv('SEREIN_TEST_PROVIDER_B','synthetic-b-secret')
