@@ -52,7 +52,7 @@ def test_three_modes_keep_original_request():
     assert 'old</orbis_user_message_time>' in text_of(late['messages'][0])
     assert 'keyword worldbook' in text_of(late['messages'][-1])
     assert 'new</orbis_user_message_time>' in text_of(late['messages'][-1])
-    assert late['messages'][1]['content'][-1]['cache_control']['type'] == 'ephemeral'
+    assert marked(late) == []
     assert messages == original
 
 
@@ -106,45 +106,85 @@ def test_native_tool_result_is_not_dropped_or_promoted_to_system():
     }
 
 
-def test_cache_breakpoint_supports_tool_use_and_uniform_prefix_threshold():
+def marked(body):
+    return [i for i, message in enumerate(body['messages'])
+            if isinstance(message['content'], list)
+            for block in message['content'] if 'cache_control' in block]
+
+
+@pytest.mark.parametrize('length, expected', [
+    (4, []), (5, [0]), (23, [0, 18]), (25, [20]), (27, [20, 22]), (47, [40, 42]),
+])
+def test_explicit_anchor_and_progress_are_independent_of_dynamic_tail(length, expected):
+    history = [{'role': 'user' if i % 2 == 0 else 'assistant', 'content': str(i)}
+               for i in range(length - 1)]
+    for size, reserve in [(1, 4000), (6000, 0)]:
+        messages = [{'role': 'system', 'content': 'fixed ' * 3000}, *history,
+                    {'role': 'system', 'content': 'book ' * size}, host('time'), user('now')]
+        model = {**MODEL, 'anthropic_system_layout': 'late-system',
+                 'prompt_cache_ttl': '1h', 'anthropic_cache_tail_tokens': reserve}
+        body = request_for(model, {'messages': messages, 'tools': [
+            {'type': 'function', 'function': {'name': 'lookup', 'parameters': {'type': 'object'}}}
+        ]})[2]
+        assert 'cache_control' not in body
+        assert marked(body) == expected
+        blocks = body['system'] + body['tools'] + [
+            block for row in body['messages'] if isinstance(row['content'], list)
+            for block in row['content']]
+        assert [b['cache_control'] for b in blocks if 'cache_control' in b] == [
+            {'type': 'ephemeral', 'ttl': '1h'}] * (2 + len(expected))
+
+
+@pytest.mark.parametrize('target', [
+    {'type': 'text', 'text': 'answer'}, {'type': 'tool_use', 'input': {}},
+    {'type': 'tool_result', 'content': 'result'},
+])
+def test_explicit_fallback_and_stale_markers(target):
+    invalid = [{'type': 'thinking'}, {'type': 'text', 'text': '  '},
+               {'type': 'citation'}, {'type': 'text', 'text': 'quote', 'citations': [{}]},
+               {'type': 'image'}, {'type': 'document'}]
+    messages = [user('short') for _ in range(26)]
+    messages[19]['content'] = [deepcopy(target), *deepcopy(invalid)]
+    messages[20]['content'] = invalid
+    messages[21]['content'] = '  '
+    for row in messages[-4:-1]:
+        row['content'] = [{'type': 'tool_result', 'cache_control': {'type': 'ephemeral'}}]
+    body = {'messages': messages, 'cache_control': {'type': 'ephemeral'}}
     context = ClientContext()
-    for name in ('claude-sonnet-4-6', 'claude-opus-4-6', 'claude-opus-4-7',
-                 'claude-opus-4-8', 'claude-sonnet-5-5', 'unknown'):
-        assert context._cache_min_tokens_for_model(name) == 4096
-        assert context._cache_tail_tokens_for_model(name) == 4000
-
-    messages = [
-        {'role':'user','content':'prefix ' * 3000},
-        {'role':'assistant','content':[
-            {'type':'tool_use','id':'call_1','name':'lookup','input':{}}]},
-        {'role':'user','content':'tail ' * 3000},
-    ]
-    assert context._find_cache_breakpoint(
-        messages, model='claude-sonnet-4-6', tail_tokens=4000) == 1
-    context._apply_explicit_anthropic_cache_control(
-        {'messages':messages}, {'type':'ephemeral'},
-        model='claude-sonnet-4-6', tail_tokens=4000)
-    assert messages[1]['content'][0]['cache_control'] == {'type':'ephemeral'}
+    context._apply_anthropic_prompt_cache(body, MODEL)
+    assert marked(body) == []
+    body['system'] = 'fixed ' * 3000
+    context._apply_anthropic_prompt_cache(body, MODEL)
+    assert 'cache_control' not in body
+    assert marked(body) == [19]
+    assert messages[19]['content'][0]['cache_control'] == {'type': 'ephemeral'}
 
 
-def test_system_and_tools_count_toward_cacheable_prefix():
+def test_long_tool_loop_keeps_current_worldbook_outside_cache():
+    messages = [{'role': 'system', 'content': 'fixed ' * 3000},
+                user('old'), {'role': 'assistant', 'content': 'answer'},
+                {'role': 'system', 'content': 'worldbook'}, host('time'), user('now')]
+    for i in range(3):
+        messages.extend([
+            {'role': 'assistant', 'content': '', 'tool_calls': [
+                {'id': str(i), 'type': 'function',
+                 'function': {'name': 'lookup', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': str(i), 'content': 'result'},
+        ])
+    body = wire(messages)
+    assert 'worldbook' in text_of(body['messages'][2])
+    assert marked(body) == [0, 1]
+
+
+def test_tools_count_toward_prefix_and_auto_mode_is_unchanged():
+    body = {'messages': [user('short') for _ in range(6)],
+            'tools': [{'name': 'lookup', 'description': 'tool ' * 3000}]}
+    auto = deepcopy(body)
     context = ClientContext()
-    messages = [
-        {'role':'user','content':'short prefix'},
-        {'role':'assistant','content':'stable answer'},
-        {'role':'user','content':'tail ' * 3000},
-    ]
-    assert context._find_cache_breakpoint(
-        messages, model='claude-sonnet-4-6', tail_tokens=4000) is None
-    payload = {
-        'system':'system ' * 3000,
-        'tools':[{'name':'lookup','description':'tool ' * 300,
-                  'input_schema':{'type':'object'}}],
-        'messages':messages,
-    }
-    context._apply_explicit_anthropic_cache_control(
-        payload, {'type':'ephemeral'}, model='claude-sonnet-4-6', tail_tokens=4000)
-    assert messages[1]['content'][-1]['cache_control'] == {'type':'ephemeral'}
+    context._apply_anthropic_prompt_cache(auto, {'prompt_cache': 'anthropic'})
+    assert auto == {**body, 'cache_control': {'type': 'ephemeral'}}
+    context._apply_anthropic_prompt_cache(body, MODEL)
+    assert marked(body) == [0, 1]
 
 
 def test_default_reserve_and_settings_validation():

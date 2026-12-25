@@ -155,82 +155,100 @@ class ClientContext:
         payload: dict[str, Any],
         cache_control: dict[str, str],
         model: str = "",
-        tail_tokens: int | None = None,
     ) -> None:
-        prefix_tokens = count_tokens_approx(self._anthropic_content_text(payload.get("system")))
+        # Native tool results and replayed assistant blocks may carry old
+        # markers. Rebuild only the explicit breakpoints on the upstream copy.
+        payload.pop("cache_control", None)
+        messages = payload.get("messages", [])
+        if not isinstance(messages, list):
+            messages = []
+        self._clear_anthropic_cache_markers(payload.get("system"))
+        self._clear_anthropic_cache_markers(payload.get("tools"))
+        for message in messages:
+            if isinstance(message, dict):
+                self._clear_anthropic_cache_markers(message.get("content"))
+
+        prefix = count_tokens_approx(self._anthropic_content_text(payload.get("system")))
         tools = payload.get("tools")
         if isinstance(tools, list):
-            prefix_tokens += count_tokens_approx(
+            prefix += count_tokens_approx(
                 json.dumps(tools, ensure_ascii=False, sort_keys=True, default=str)
             )
         self._attach_cache_control_to_anthropic_content(payload, "system", cache_control)
         self._attach_cache_control_to_anthropic_tools(payload, cache_control)
-        messages = payload.get("messages", [])
-        if not isinstance(messages, list):
+
+        # Leave two recent exchanges editable. Never base the position on
+        # the size of the worldbook or timestamp in the current turn.
+        end = len(messages) - 1 - 4
+        # A tool loop can extend the current user turn beyond four messages.
+        # Keep the user message carrying its dynamic context outside the prefix.
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, list) and any(
+                isinstance(block, dict) and block.get("type") == "tool_result"
+                for block in content
+            ):
+                continue
+            end = min(end, index - 1)
+            break
+        progress = self._find_cache_breakpoint(messages, end)
+        if progress is None:
             return
 
-        breakpoint_index = self._find_cache_breakpoint(
-            messages,
-            model=model,
-            tail_tokens=tail_tokens,
-            prefix_tokens=prefix_tokens,
-        )
-        if breakpoint_index is None:
+        # Keep the existing conservative prefix minimum. Stop counting as
+        # soon as it is met, without estimating the volatile tail.
+        minimum = self._cache_min_tokens_for_model(model)
+        for index in range(progress + 1):
+            if prefix >= minimum:
+                break
+            prefix += self._anthropic_message_token_estimate(messages[index])
+        if prefix < minimum:
             return
-        message = messages[breakpoint_index]
-        if isinstance(message, dict):
-            self._attach_cache_control_to_anthropic_content(message, "content", cache_control)
+
+        # Resolve both positions independently so an invalid block at a
+        # stride boundary cannot move the anchor back an entire stride.
+        anchor = self._find_cache_breakpoint(messages, end // 20 * 20)
+        for index in {anchor, progress}:
+            if index is not None:
+                self._attach_cache_control_to_anthropic_content(
+                    messages[index], "content", cache_control
+                )
+
+    def _clear_anthropic_cache_markers(self, blocks: Any) -> None:
+        if isinstance(blocks, list):
+            for block in blocks:
+                if isinstance(block, dict):
+                    block.pop("cache_control", None)
+                    if block.get("type") == "tool_result":
+                        self._clear_anthropic_cache_markers(block.get("content"))
 
     @staticmethod
     def _cache_min_tokens_for_model(model: str) -> int:
-        # A conservative, model-independent estimate, not the provider's exact
-        # minimum. The independent tail reserve remains 4000 by default.
         return 4096
 
-    @staticmethod
-    def _cache_tail_tokens_for_model(model: str) -> int:
-        return 4000
-
-    def _find_cache_breakpoint(
-        self,
-        messages: list[Any],
-        *,
-        model: str = "",
-        tail_tokens: int | None = None,
-        prefix_tokens: int = 0,
-    ) -> int | None:
-        if not isinstance(messages, list) or len(messages) < 3:
-            return None
-        min_tokens = self._cache_min_tokens_for_model(model)
-        tail_target = self._cache_tail_tokens_for_model(model) if tail_tokens is None else tail_tokens
-        estimates = [
-            self._anthropic_message_token_estimate(message)
-            if isinstance(message, dict)
-            else count_tokens_approx(str(message or ""))
-            for message in messages
-        ]
-        prefix_tokens = max(0, int(prefix_tokens)) + sum(estimates)
-        tail_tokens = 0
-        for index in range(len(messages) - 2, -1, -1):
-            tail_tokens += estimates[index + 1]
-            prefix_tokens -= estimates[index + 1]
+    def _find_cache_breakpoint(self, messages: list[Any], end: int) -> int | None:
+        for index in range(end, -1, -1):
             message = messages[index]
-            if not isinstance(message, dict) or message.get("role") != "assistant":
+            if not isinstance(message, dict) or message.get("role") not in {"user", "assistant"}:
                 continue
-            if (prefix_tokens >= min_tokens and tail_tokens >= tail_target
-                    and self._anthropic_content_has_cache_target(message.get("content"))):
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return index
+            if isinstance(content, list) and any(self._anthropic_cache_target(b) for b in content):
                 return index
         return None
 
     @staticmethod
-    def _anthropic_content_has_cache_target(content: Any) -> bool:
-        if isinstance(content, str):
-            return bool(content.strip())
-        return isinstance(content, list) and any(
-            isinstance(block, dict)
-            and block.get("type") in {"text", "image", "document", "tool_use", "tool_result"}
-            for block in content
-        )
+    def _anthropic_cache_target(block: Any) -> bool:
+        if not isinstance(block, dict):
+            return False
+        if block.get("type") in {"tool_use", "tool_result"}:
+            return True
+        return (block.get("type") == "text" and not block.get("citations")
+                and isinstance(block.get("text"), str) and bool(block["text"].strip()))
 
     def _anthropic_message_token_estimate(self, message: dict[str, Any]) -> int:
         if not isinstance(message, dict):
@@ -276,8 +294,6 @@ class ClientContext:
         for tool in reversed(tools):
             if not isinstance(tool, dict):
                 continue
-            if tool.get("cache_control"):
-                return True
             tool["cache_control"] = deepcopy(cache_control)
             return True
         return False
@@ -305,9 +321,7 @@ class ClientContext:
         for block in reversed(content):
             if not isinstance(block, dict):
                 continue
-            if block.get("cache_control"):
-                return True
-            if block.get("type") in {"text", "image", "document", "tool_use", "tool_result"}:
+            if self._anthropic_cache_target(block):
                 block["cache_control"] = deepcopy(cache_control)
                 return True
         return False
@@ -1700,7 +1714,6 @@ class ClientContext:
             payload,
             cache_control,
             model=str(payload.get("model") or ""),
-            tail_tokens=upstream.get("anthropic_cache_tail_tokens"),
         )
 
     def _anthropic_cache_control(self, upstream: dict[str, Any]) -> dict[str, str]:
