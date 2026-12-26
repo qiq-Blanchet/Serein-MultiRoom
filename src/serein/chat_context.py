@@ -135,6 +135,9 @@ class ClientContext:
         reasoning = assistant_message.get("reasoning_content")
         if isinstance(reasoning, str) and reasoning.strip():
             return True
+        details = assistant_message.get("reasoning_details")
+        if isinstance(details, list) and details:
+            return True
         tool_calls = assistant_message.get("tool_calls")
         return isinstance(tool_calls, list) and bool(tool_calls)
 
@@ -1696,6 +1699,18 @@ class ClientContext:
         except (TypeError, ValueError):
             return 1024
 
+    def _has_anthropic_cache_marker(self, blocks: Any) -> bool:
+        if not isinstance(blocks, list):
+            return False
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if "cache_control" in block:
+                return True
+            if block.get("type") == "tool_result" and self._has_anthropic_cache_marker(block.get("content")):
+                return True
+        return False
+
     def _apply_anthropic_prompt_cache(
         self,
         payload: dict[str, Any],
@@ -1706,6 +1721,13 @@ class ClientContext:
             return
         cache_control = self._anthropic_cache_control(upstream)
         if strategy == "anthropic":
+            # Native clients may already use all four slots. Prefer their block markers.
+            if (self._has_anthropic_cache_marker(payload.get("system"))
+                    or self._has_anthropic_cache_marker(payload.get("tools"))
+                    or any(self._has_anthropic_cache_marker(m.get("content"))
+                           for m in payload.get("messages", []) if isinstance(m, dict))):
+                payload.pop("cache_control", None)
+                return
             if payload.get("cache_control"):
                 return
             payload["cache_control"] = cache_control

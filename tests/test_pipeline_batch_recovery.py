@@ -229,8 +229,7 @@ def test_isolated_recovery_keeps_later_same_chat_routing_history_usable(settings
         assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==8
 
 
-@pytest.mark.parametrize('upgrade',[False,True])
-def test_completed_isolation_parent_keeps_deferred_child_replanning_legal(settings,monkeypatch,upgrade):
+def completed_isolation_with_deferred_child(settings):
     seed(settings,count=2,size=100,session='terminal-isolation')
     async def run(role,request):
         out=short_output(role,request)
@@ -247,6 +246,12 @@ def test_completed_isolation_parent_keeps_deferred_child_replanning_legal(settin
         item=pending.entries(store.conn)[0]
         receipt=json.loads(store.conn.execute('SELECT result_json FROM pipeline_batches WHERE id=?',(item['batch_id'],)).fetchone()[0])['isolation_receipt']
         saved=[dict(r) for r in store.conn.execute('SELECT * FROM fact_events')]
+    return item,receipt,saved
+
+
+@pytest.mark.parametrize('upgrade',[False,True])
+def test_completed_isolation_parent_keeps_deferred_child_replanning_legal(settings,monkeypatch,upgrade):
+    item,receipt,saved=completed_isolation_with_deferred_child(settings)
     if upgrade:monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-terminal-upgrade')
     pending.resume(settings.database,item['id'],replan=True)
     finish_recovery(settings)
@@ -751,3 +756,106 @@ def test_skip_rejects_half_processed_exchange_even_without_revision(settings):
     with pytest.raises(Conflict, match='完整问答'):
         asyncio.run(recovery.recover_batch(settings.database, batch_id, 'skip', 'SKIP_PIPELINE_BATCH'))
     assert rows(settings,'raw_processing') == [(1, 'other', 'settled')]
+
+
+@pytest.mark.parametrize('path,outcome', [
+    ('done', 'settled'), ('done', 'skipped'), ('done', 'manual_skip'), ('done', 'manual_ignore'),
+    ('resume', 'settled'), ('replan', 'skipped'), ('group', 'settled'),
+])
+def test_skip_only_residual_reply_after_partial_settlement(settings, outcome, path):
+    from test_pipeline_pending import retained
+    if path == 'group':
+        item, receipt, _ = completed_isolation_with_deferred_child(settings)
+    else:
+        item = retained(settings)
+        seed(settings, count=1, size=60, session='independent')
+        assert asyncio.run(p.advance(settings.database, include_recent=True, runner=short_runner))['events'] == 1
+    batch = item['batch_id']
+    with Store(settings.database) as store:
+        # Historical split ledger: a completed batch kept only the reply.
+        store.conn.execute('INSERT INTO raw_processing VALUES (1,?,?)', (batch, outcome))
+        store.conn.execute("UPDATE pipeline_pending_materials SET source_ids_json='[2]' WHERE id=?", (item['id'],))
+        if path == 'group':
+            assert store.conn.execute("SELECT count(*) FROM pipeline_batches WHERE status='done' AND id IN (?,?)",
+                                      (batch, receipt['parent'])).fetchone()[0] == 2
+    if path in ('resume', 'replan'):
+        batch = pending.resume(settings.database, item['id'], replan=path == 'replan')['batch_id']
+        assert batch != item['batch_id']
+        assert pending.park(settings.database, {'id': batch}, 'Synthetic repeat failure')['pending'] == 1
+        with pytest.raises(Conflict, match='完整问答'):
+            recovery.recovery_preview(settings.database, batch, 2000)
+        with pytest.raises(Conflict, match='完整问答'):
+            asyncio.run(recovery.recover_batch(settings.database, batch, 'rebatch', 'REBATCH_PIPELINE_BATCH', 2000))
+    before = {table: rows(settings, table) for table in ('raw_events', 'fact_events', 'fact_event_sources')}
+    assert before['fact_events']
+    ledger = rows(settings, 'raw_processing')
+    batches = rows(settings, 'pipeline_batches')
+    preview = recovery.recovery_preview(settings.database, batch, action='skip')
+    assert preview['skipped_originals'] == 1
+    result = asyncio.run(recovery.recover_batch(settings.database, batch, 'skip', 'SKIP_PIPELINE_BATCH',
+                                                skip_revision=preview['skip_revision']))
+    assert result['skipped_originals'] == 1
+    after = rows(settings, 'raw_processing')
+    assert [r for r in after if r[0] != 2] == ledger
+    assert [(r[0], r[2]) for r in after if r[0] == 2] == [(2, 'manual_skip')]
+    assert all(rows(settings, table) == old for table, old in before.items())
+    if path == 'done':
+        assert rows(settings, 'pipeline_batches') == batches
+    with Store(settings.database, read_only=True) as store:
+        if path == 'group':
+            child = store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (batch,)).fetchone()
+            assert tuple(child) in batches
+            assert json.loads(child['result_json'])['isolation_receipt'] == receipt
+            parent = store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?', (receipt['parent'],)).fetchone()
+            assert parent['status'] == 'done'
+        status = store.conn.execute('SELECT status FROM pipeline_pending_materials WHERE id=?', (item['id'],)).fetchone()[0]
+        assert status == 'resolved_skipped'
+
+
+@pytest.mark.parametrize('case', ['parked', 'unrecognized_outcome'])
+def test_done_rejects_unfinished_or_unsettled_residual(settings, case):
+    from test_pipeline_pending import retained
+    item = retained(settings)
+    batch = item['batch_id']
+    with Store(settings.database) as store:
+        if case == 'parked':
+            data = json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',
+                                                 (batch,)).fetchone()[0])
+            data['routing_messages'] = data['messages'] = data['parked'] = data['messages'][:1]
+            store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?', (encode(data), batch))
+            store.conn.execute("UPDATE pipeline_pending_materials SET source_ids_json='[1]' WHERE id=?", (item['id'],))
+        else:
+            store.conn.execute("INSERT INTO raw_processing VALUES (1,?,'archived_only')", (batch,))
+            store.conn.execute("UPDATE pipeline_pending_materials SET source_ids_json='[2]' WHERE id=?", (item['id'],))
+    with pytest.raises(Conflict, match='完整问答'):
+        recovery.recovery_preview(settings.database, batch, action='skip')
+
+
+@pytest.mark.parametrize('reference', ['context', 'adopt'])
+@pytest.mark.parametrize('path', ['done', 'failed', 'rebatch'])
+def test_foreign_curator_blocks_pending_recovery(settings, path, reference):
+    from test_pipeline_pending import retained
+    if path == 'done':
+        item = retained(settings)
+    else:
+        failed(settings)
+        with Store(settings.database, read_only=True) as store:
+            item, = pending.entries(store.conn)
+    batch = item['batch_id']
+    action = 'rebatch' if path == 'rebatch' else 'skip'
+    preview = recovery.recovery_preview(settings.database, batch, 2000, action='skip' if action == 'skip' else None)
+    # A different session can share a Track and acquire the reservation after preview.
+    output = ({'context_request': {'pending_material_id': item['id']}} if reference == 'context'
+              else {'adopt_pending_material_ids': [item['id']]})
+    with Store(settings.database) as store:
+        store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES ('foreign','other','{}','waiting_materials')")
+        store.conn.execute("INSERT INTO pipeline_jobs VALUES ('foreign-job','foreign','event_curator:0','{}',?)",
+                           (encode(output),))
+    before = {t: rows(settings, t) for t in ('raw_processing', 'pipeline_pending_materials', 'pipeline_batches')}
+    with pytest.raises(Conflict, match='其他批次已读取这份待办'):
+        recovery.recovery_preview(settings.database, batch, 2000, action='skip' if action == 'skip' else None)
+    with pytest.raises(Conflict, match='其他批次已读取这份待办'):
+        asyncio.run(recovery.recover_batch(settings.database, batch, action,
+                                           'SKIP_PIPELINE_BATCH' if action == 'skip' else 'REBATCH_PIPELINE_BATCH',
+                                           2000, skip_revision=preview.get('skip_revision')))
+    assert all(rows(settings, t) == old for t, old in before.items())

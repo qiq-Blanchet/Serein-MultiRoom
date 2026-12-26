@@ -5,7 +5,7 @@ import json
 from ..core.store import Conflict, Store, digest, encode, now
 from ..work_tasks import _get
 from . import pipeline as p
-from .pipeline_recovery import _message_key, _same_scope
+from .pipeline_recovery import _assert_pending_unreferenced, _message_key, _same_scope
 
 
 def _require(condition):
@@ -145,16 +145,7 @@ def _proof(conn, pending_id, viewed=None):
     for other, in conn.execute("""SELECT source_ids_json FROM pipeline_pending_materials
             WHERE id<>? AND status IN ('open','running')""", (pending_id,)):
         _require(messages.keys().isdisjoint(json.loads(other)))
-    # A Curator can already have requested this reservation while it still
-    # appears open. Do not invalidate that frozen read or adoption.
-    for output, in conn.execute(f"""SELECT j.output_json FROM pipeline_batches b
-            JOIN pipeline_jobs j ON j.batch_id=b.id
-            WHERE b.scope=? AND b.id<>? AND b.status IN ({p.UNFINISHED},'waiting_materials')
-              AND j.role LIKE 'event_curator:%' AND j.output_json IS NOT NULL""",
-            (row['scope'], row['batch_id'])):
-        job = json.loads(output)
-        _require((job.get('context_request') or {}).get('pending_material_id') != pending_id
-                 and pending_id not in job.get('adopt_pending_material_ids', []))
+    _assert_pending_unreferenced(conn, row['batch_id'], pending_id)
     operations = defaultdict(dict)
     counts = Counter()
     for raw in originals:
@@ -184,7 +175,11 @@ def _verified(conn, pending_id, viewed=None):
         return None
     try:
         return _proof(conn, pending_id, viewed)
-    except (Conflict, KeyError, TypeError, AttributeError, json.JSONDecodeError):
+    except Conflict:
+        if viewed is None:
+            raise
+        return None
+    except (KeyError, TypeError, AttributeError, json.JSONDecodeError):
         # An incomplete historical receipt must not disable reading the originals.
         return None
 

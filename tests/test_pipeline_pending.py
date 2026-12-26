@@ -978,19 +978,28 @@ def test_pending_resolution_rechecks_revision_and_pipeline_lease(settings):
     assert resolution_snapshot(settings)==before and confirm()==current
 
 
-def test_pending_resolution_preserves_another_curators_frozen_read(settings):
+@pytest.mark.parametrize('other_scope, output', [
+    (False, {'context_request': {'pending_material_id': 1}}),
+    (True, {'context_request': {'pending_material_id': 1}}),
+    (True, {'adopt_pending_material_ids': [1]}),
+])
+def test_pending_resolution_preserves_another_curators_frozen_read(settings, other_scope, output):
     stale_adoption(settings)
     client=resolution_client(settings)
     path='/v1/pipeline/pending/1'
     proof=client.get(path).json()['resolution']
     with Store(settings.database) as store:
         store.conn.execute("""INSERT INTO pipeline_batches(id,scope,input_json,status)
-            SELECT 'other',scope,'{}','pending' FROM pipeline_pending_materials""")
-        store.conn.execute("""INSERT INTO pipeline_jobs SELECT 'other:curator','other',role,request_json,output_json
-            FROM pipeline_jobs WHERE json_extract(output_json,'$.context_request.pending_material_id')=1""")
+            SELECT 'other',CASE WHEN ? THEN 'other-session' ELSE scope END,'{}','pending'
+            FROM pipeline_pending_materials WHERE id=1""", (other_scope,))
+        store.conn.execute("INSERT INTO pipeline_jobs VALUES ('other:curator','other','event_curator:0','{}',?)",
+                           (json.dumps(output),))
+    before = resolution_snapshot(settings)
     assert 'resolution' not in client.get(path).json()
-    assert client.post('/v1/pipeline/resolve-pending',json={'pending_id':1,'revision':proof['revision'],
-        'confirm':'RESOLVE_PROCESSED_PENDING'}).status_code==400
+    response = client.post('/v1/pipeline/resolve-pending',json={'pending_id':1,'revision':proof['revision'],
+        'confirm':'RESOLVE_PROCESSED_PENDING'})
+    assert response.status_code == 400 and '其他批次已读取这份待办' in response.text
+    assert resolution_snapshot(settings) == before
 
 
 def test_pending_resolution_only_one_concurrent_confirmation_succeeds(settings):

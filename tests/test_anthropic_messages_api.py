@@ -94,9 +94,13 @@ def test_native_sse_preserves_protocol_and_archives_only_completed(deployment, m
         {'type': 'content_block_stop', 'index': 0},
         {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'redacted_thinking', 'data': 'opaque'}},
         {'type': 'content_block_stop', 'index': 1},
-        {'type': 'content_block_start', 'index': 2, 'content_block': {'type': 'text', 'text': ''}},
-        {'type': 'content_block_delta', 'index': 2, 'delta': {'type': 'text_delta', 'text':'Final answer'}},
+        {'type': 'content_block_start', 'index': 2, 'content_block': {
+            'type': 'server_tool_use', 'id': 'srv_1', 'name': 'web_search', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 2, 'delta': {'type': 'input_json_delta', 'partial_json':'{}'}},
         {'type': 'content_block_stop', 'index': 2},
+        {'type': 'content_block_start', 'index': 3, 'content_block': {'type': 'text', 'text': ''}},
+        {'type': 'content_block_delta', 'index': 3, 'delta': {'type': 'text_delta', 'text':'Final answer'}},
+        {'type': 'content_block_stop', 'index': 3},
         {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 10}},
     ]
     if terminal == 'complete':
@@ -105,7 +109,7 @@ def test_native_sse_preserves_protocol_and_archives_only_completed(deployment, m
         events.append({'type': 'error', 'error': {'message': 'Sensitive upstream error'}})
     wire = ''.join('event: '+e['type']+'\ndata: '+json.dumps(e)+'\n\n' for e in events)
     clients = install_transport(monkeypatch, lambda _: httpx.Response(200, text=wire, headers={'content-type':'text/event-stream'}))
-    result = client.post(PATH, json={'messages':[{'role':'user','content':'Question'}],'max_tokens':64,'stream':True})
+    result = client.post('/v1/messages', json={'messages':[{'role':'user','content':'Question'}],'max_tokens':64,'stream':True})
     assert result.status_code == 200, result.text
     assert '[DONE]' not in result.text and all(c.is_closed for c in clients)
     if terminal == 'complete':
@@ -114,6 +118,34 @@ def test_native_sse_preserves_protocol_and_archives_only_completed(deployment, m
     else:
         assert 'event: error' in result.text and 'Sensitive upstream error' not in result.text
         assert originals(settings) == []
+
+
+def test_redacted_only_is_a_completed_response(deployment, monkeypatch):
+    _, client = deployment
+    configure_native(client)
+    result = answer([{'type': 'redacted_thinking', 'data': 'opaque'}])
+    install_transport(monkeypatch, lambda _: httpx.Response(200, json=result))
+    response = client.post(PATH, json={'messages': [{'role': 'user', 'content': 'Question'}], 'max_tokens': 64})
+    assert response.json() == result
+    row = client.get('/api/gateway-injections').json()['items'][0]
+    assert row['payload']['request_status'] == 'completed'
+
+
+def test_native_automatic_cache_respects_four_client_markers(deployment, monkeypatch):
+    _, client = deployment
+    configure_native(client, prompt_cache='anthropic')
+    mark = {'cache_control': {'type': 'ephemeral'}}
+    block = {'type': 'text', 'text': 'fixed', **mark}
+    requests = []
+    def upstream(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=answer([FINAL]))
+    install_transport(monkeypatch, upstream)
+    response = client.post(PATH, json={'system': [block], 'tools': [{**TOOL, **mark}],
+        'messages': [{'role': 'user', 'content': [block, block]}], 'max_tokens': 64})
+    assert response.status_code == 200
+    assert 'cache_control' not in requests[0]
+    assert json.dumps(requests[0]).count('"cache_control"') == 4
 
 
 def test_native_explicit_cache_keeps_signed_history_and_uses_two_breakpoints(deployment, monkeypatch):

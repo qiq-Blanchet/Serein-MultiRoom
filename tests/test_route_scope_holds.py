@@ -155,6 +155,19 @@ def test_watermark_never_splits_pair_even_with_budget_change(settings,limit):
     assert p.new_batch(settings.database,False,Clock.value) is None
 
 
+@pytest.mark.parametrize('late_reply,expected', [(2,[7,8]), (4,[1,2])])
+def test_watermark_stops_at_first_late_exchange_only_in_its_session(settings,late_reply,expected):
+    start=Clock.value.replace(hour=2,minute=10)
+    seed(settings,session='skewed',start=start,count=3)
+    seed(settings,session='other',start=start,count=1)
+    p.initialize(settings.database)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE raw_events SET created_at='2026-10-10T03:01:00+08:00' WHERE id=?", (late_reply,))
+    data=json.loads(p.new_batch(settings.database,False,Clock.value)['input_json'])
+    assert [m['id'] for m in data['routing_messages']]==expected
+    assert [m['id'] for m in data['messages']]==expected
+
+
 @pytest.mark.parametrize('bad',['json','bridge','transport'])
 def test_route_failure_budget_holds_scope_across_restart_new_raw_and_budget(settings,monkeypatch,bad):
     seed(settings)

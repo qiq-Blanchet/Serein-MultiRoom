@@ -96,6 +96,19 @@ def test_pre_46_unknown_and_other_providers_keep_original_transport():
     assert 'thinking' not in body and body['max_tokens'] == 1024
 
 
+@pytest.mark.parametrize('kind', ['server_tool_use', 'mcp_tool_use'])
+def test_provider_tool_input_does_not_create_chat_tool_calls(kind):
+    stream = AnthropicStream('synthetic')
+    block = {'type': kind, 'id': 'provider', 'name': 'lookup', 'input': {}}
+    stream.convert({'type': 'content_block_start', 'index': 0, 'content_block': block})
+    assert stream.convert({'type': 'content_block_delta', 'index': 0,
+                           'delta': {'type': 'input_json_delta', 'partial_json': '{}'}}) is None
+    assert stream.native_content() == [block]
+    text = stream.convert({'type': 'content_block_start', 'index': 1,
+                           'content_block': {'type': 'text', 'text': 'continued'}})
+    assert text['choices'][0]['delta'] == {'content': 'continued'}
+
+
 def test_visible_stream_and_signature_roundtrip():
     stream = AnthropicStream(MODEL['model'])
     state = {'message': {'role':'assistant','content':'','reasoning_content':''},

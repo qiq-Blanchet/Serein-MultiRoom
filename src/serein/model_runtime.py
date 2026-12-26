@@ -432,7 +432,11 @@ class AnthropicStream:
         elif kind=='content_block_delta':
             value=event.get('delta',{});typ=value.get('type')
             if typ=='text_delta':delta={'content':value.get('text','')}
-            elif typ=='input_json_delta':delta={'tool_calls':[{'index':self.tools[index],'function':{'arguments':value.get('partial_json','')}}]}
+            elif typ=='input_json_delta':
+                # Provider tools also stream JSON but have no Chat tool-call index.
+                if index not in self.tools:
+                    return None
+                delta={'tool_calls':[{'index':self.tools[index],'function':{'arguments':value.get('partial_json','')}}]}
             elif typ in ('thinking_delta','signature_delta'):
                 delta={'reasoning_details':[{'type':'reasoning.text','format':'anthropic-claude-v1','index':index,
                     **({'text':value.get('thinking','')} if typ=='thinking_delta' else {'signature':value.get('signature','')})}]}

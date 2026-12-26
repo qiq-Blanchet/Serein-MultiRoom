@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+from itertools import takewhile
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from ..core.store import Store, Conflict, encode, digest, now
@@ -300,10 +301,11 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
             visited.add((source, session))
             if digest(encode([source,session]))[:20] in held_scopes:continue
             rows = pending_session_messages(store.conn, source, session, filters)
-            # Test the watermark on whole envelopes, even across database pages.
-            eligible_rows = (m for unit in iter_dialogue_units(rows)
-                             if max(datetime.fromisoformat(m['created_at'].replace('Z','+00:00')) for m in unit)<=watermark
-                             for m in unit)
+            # Clock skew must not let a later exchange overtake a blocked one.
+            eligible_units = takewhile(
+                lambda unit: max(datetime.fromisoformat(m['created_at'].replace('Z','+00:00')) for m in unit)<=watermark,
+                iter_dialogue_units(rows))
+            eligible_rows = (m for unit in eligible_units for m in unit)
             for eligible, following in frames_with_lookahead(eligible_rows, policy['max_input_chars']):
                 if following and not dialogue_unit_is_complete(following):
                     eligible = [*eligible, *following]

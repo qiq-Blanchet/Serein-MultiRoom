@@ -176,6 +176,23 @@ def test_long_tool_loop_keeps_current_worldbook_outside_cache():
     assert marked(body) == [0, 1]
 
 
+@pytest.mark.parametrize('section', ['system', 'tools', 'messages', 'tool_result'])
+def test_automatic_cache_prefers_client_blocks(section):
+    marker = {'type': 'ephemeral', 'ttl': '1h'}
+    block = {'type': 'text', 'text': 'fixed', 'cache_control': marker}
+    if section == 'system':
+        body = {'system': [block]}
+    elif section == 'tools':
+        body = {'tools': [{'name': 'lookup', 'cache_control': marker}]}
+    else:
+        content = [block] if section == 'messages' else [{'type': 'tool_result', 'content': [block]}]
+        body = {'messages': [user(content)]}
+    expected = deepcopy(body)
+    body['cache_control'] = {'type': 'ephemeral'}
+    ClientContext()._apply_anthropic_prompt_cache(body, {'prompt_cache': 'anthropic'})
+    assert body == expected
+
+
 def test_tools_count_toward_prefix_and_auto_mode_is_unchanged():
     body = {'messages': [user('short') for _ in range(6)],
             'tools': [{'name': 'lookup', 'description': 'tool ' * 3000}]}
