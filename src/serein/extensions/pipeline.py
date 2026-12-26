@@ -30,6 +30,7 @@ _RUNTIME_CONTRACT_FILES = (
     'pipeline.py', 'pipeline_latest.py', 'pipeline_audit.py', 'pipeline_images.py',
     'pipeline_rules.py', 'pipeline_continuity.py', 'pipeline_materials.py',
     'pipeline_admission.py', 'pipeline_recovery.py', 'pipeline_limits.py', 'pipeline_tracks.py', 'pipeline_pending.py',
+    'pipeline_groups.py',
 )
 
 
@@ -45,6 +46,21 @@ def runtime_revision():
 
 class PausedBatch(ValueError):
     pass
+
+
+class StageOutputError(ValueError):
+    """Verified group-local model output validation, never storage/transport."""
+
+
+def validate_model_output(request, output):
+    try:
+        return validate(request, output)
+    except latest.CuratorCoverageError:
+        raise
+    except ValueError as error:
+        if request['role'] in ('event_curator', 'event_writer') and not request.get('transcription_only'):
+            raise StageOutputError(str(error)) from error
+        raise
 
 
 class PromptLimitError(ValueError):
@@ -77,10 +93,10 @@ def initialize(database):
         initialize_recovery(store.conn)
         with store.transaction(immediate=True):
             pending_materials.initialize(store.conn)
+            from ..imports import archive_imported_originals
+            archive_imported_originals(store.conn)
         from ..image_transcription import initialize_failures
         initialize_failures(store.conn)
-        from ..imports import archive_imported_originals
-        archive_imported_originals(store.conn)
         # Imported history uses a compact upload boundary rather than thousands
         # of per-message raw_processing rows. Retire only unfinished frozen plans
         # that crossed one of those explicit boundaries.
@@ -153,9 +169,18 @@ SCOPE_HEAD="""NOT EXISTS (SELECT 1 FROM pipeline_batches h WHERE h.scope=b.scope
 QUEUE_ORDER="COALESCE(json_extract(b.input_json,'$.queue_order'),b.rowid),COALESCE(json_extract(b.input_json,'$.recovery_path'),''),b.rowid"
 
 
-def pending_session_messages(conn, source, session, filters):
+def _pending_filters(conn):
+    upload=''
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='file_imports'").fetchone():
+        upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
+    boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
+    return upload+boundary+pending_materials.reservation_clause()
+
+
+def pending_session_messages(conn, source, session, filters, *, timing_only=False):
     page_size = 48
-    query = ('SELECT r.* FROM raw_events r WHERE source=? AND session_id=? '
+    columns = 'r.id,r.role,r.created_at,r.metadata_json' if timing_only else 'r.*'
+    query = ('SELECT '+columns+' FROM raw_events r WHERE source=? AND session_id=? '
              'AND NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)' + filters)
     after = None
     while True:
@@ -165,9 +190,21 @@ def pending_session_messages(conn, source, session, filters):
         for row in conn.execute(query + clause + ' ORDER BY r.id LIMIT ?', (*args, page_size)):
             count += 1
             after = row['id']
-            yield task_message(row)
+            if timing_only:
+                yield {'role':row['role'],'created_at':row['created_at'],'metadata':json.loads(row['metadata_json'] or '{}')}
+            else:
+                yield task_message(row)
         if count < page_size:
             return
+
+
+def _recent_context(conn, first):
+    return [task_message(row) for row in conn.execute("""
+        SELECT r.* FROM raw_events r WHERE source=? AND session_id=? AND id<?
+        AND julianday(created_at)<=julianday(?) AND NOT EXISTS (
+            SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id AND p.outcome='manual_ignore')
+        ORDER BY id DESC LIMIT 6""",
+        (first['source'],first['original_session_id'],first['id'],first['created_at']))][::-1]
 
 
 def new_batch(database,include_recent,clock=None,*,retry_repair=False):
@@ -189,6 +226,8 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
         old=store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status='pending' AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER+" LIMIT 1").fetchone()
         if old:
             old_data=json.loads(old['input_json'])
+            if old_data.get('isolated_groups'):
+                return dict(old)
             if old_data.get('resume_pending_id'):
                 return dict(old)  # Only explicit rebatching may replace retained material frames.
             if old_data.get('rebatch_of'):
@@ -201,9 +240,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                         old_data.update(tracks=tracks,next_track_ordinal=ordinal)
                     except RoutingRecoveryError as error:
                         old_data['routing_evidence_error']=str(error)
-                    old_data['recent']=[task_message(row) for row in store.conn.execute(
-                        'SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',
-                        (first['source'],first['original_session_id'],first['id'],first['created_at']))][::-1]
+                    old_data['recent']=_recent_context(store.conn,first)
                     store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(encode(old_data),old['id']))
                     return {**dict(old),'input_json':encode(old_data)}
                 return dict(old)
@@ -255,18 +292,14 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                 for card in cards:store.conn.execute('INSERT OR IGNORE INTO pipeline_tracks VALUES (?,?,?)',(card['track_id'],old_data['scope'],encode(card)))
                 record_routes(store.conn,old['id'],assignments)
             store.conn.execute("UPDATE pipeline_batches SET status='superseded_input_budget' WHERE id=?",(old['id'],))
-        complete_upload=''
-        if store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='file_imports'").fetchone():
-            complete_upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
-        import_boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
-        import_boundary+=pending_materials.reservation_clause()
-        scopes=store.conn.execute('SELECT r.source,r.session_id FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)'+complete_upload+import_boundary+' ORDER BY r.id')
+        filters=_pending_filters(store.conn)
+        scopes=store.conn.execute('SELECT r.source,r.session_id FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)'+filters+' ORDER BY r.id')
         visited = set()
         for source,session in scopes:
             if (source, session) in visited:continue
             visited.add((source, session))
             if digest(encode([source,session]))[:20] in held_scopes:continue
-            rows = pending_session_messages(store.conn, source, session, complete_upload + import_boundary)
+            rows = pending_session_messages(store.conn, source, session, filters)
             # Test the watermark on whole envelopes, even across database pages.
             eligible_rows = (m for unit in iter_dialogue_units(rows)
                              if max(datetime.fromisoformat(m['created_at'].replace('Z','+00:00')) for m in unit)<=watermark
@@ -300,7 +333,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                     except RoutingRecoveryError as error:
                         tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                         routing_error=str(error)
-                recent=[task_message(row) for row in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,eligible[0]['id'],eligible[0]['created_at']))][::-1]
+                recent=_recent_context(store.conn,eligible[0])
                 data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
                 if routing_error:data['routing_evidence_error']=routing_error
                 key='pipeline:'+digest(encode(data))
@@ -761,40 +794,64 @@ def bridge_only_skip_plan(component):
 
 def curator_omission_plan(component,output):
     stable_ids=sorted({int(item['id']) for item in component.get('messages') or []})
-    missing=output['_host_curator_omission']['missing_source_message_ids']
+    receipt=output['_host_curator_omission']
+    missing=receipt['missing_source_message_ids']
     if not missing or not set(missing).issubset(stable_ids):
         raise ValueError('Host Curator omission record is outside its frozen stable sources')
+    entry={'reason':'curator_omitted','missing_source_message_ids':missing}
+    if receipt.get('base_event_ids'):entry['base_event_ids']=receipt['base_event_ids']
+    return _deferred_review(stable_ids,entry)
+
+
+def _deferred_review(stable_ids,entry):
     return {'events':[],'skip_source_message_ids':[],'defer_source_message_ids':stable_ids,
-            'hard_skips':[], 'curator_omission_deferrals':[
-                {'reason':'curator_omitted','missing_source_message_ids':missing,
-                 'deferred_source_message_ids':stable_ids}]}
+            'hard_skips':[], 'curator_omission_deferrals':[{**entry,'deferred_source_message_ids':stable_ids}]}
+
+
+def _review_links(component,plan):
+    # Reading a catalog or seeing a candidate does not confer ownership.
+    sources={m['id'] for m in component['messages']}
+    reviewed=plan.get('_before_gate',plan['events'])
+    sources.update(i for e in reviewed for i in e.get('source_message_ids',[]))
+    bases={base for e in reviewed for base in e.get('base_event_ids',[])}
+    bases.update(e['capacity_recovery']['base_event_id'] for e in reviewed if e.get('capacity_recovery'))
+    bases.update(base for row in plan.get('hard_skips',[]) for base in row.get('active_base_event_ids',[]))
+    bases.update(base for row in plan.get('curator_omission_deferrals',[]) for base in row.get('base_event_ids',[]))
+    for candidate in component.get('base_event_candidates',[]):
+        if candidate['event_id'] in bases:sources.update(candidate['source_message_ids'])
+    return ({('source',i) for i in sources} | {('base',i) for i in bases} |
+            {('pending',i) for i in component.get('adopted_pending_ids',[])})
 
 
 def propagate_curator_omission(plans):
-    deferred={source_id for _,plan,_ in plans for entry in plan.get('curator_omission_deferrals',[])
-              for source_id in entry['deferred_source_message_ids']}
-    if not deferred:return plans
+    if not any(plan.get('curator_omission_deferrals') for _,plan,_ in plans):return plans
     plans=list(plans)
+    links=[_review_links(component,plan) for component,plan,_ in plans]
+    deferred={link for group,(_,plan,_) in zip(links,plans) if plan.get('curator_omission_deferrals') for link in group}
     changed=True
     while changed:
         changed=False
         for index,(component,plan,_) in enumerate(plans):
             if plan.get('curator_omission_deferrals'):
                 continue
-            stable_ids={int(item['id']) for item in component.get('messages') or []}
-            shared=stable_ids.intersection(deferred)
+            shared=links[index] & deferred
             if not shared:
                 continue
-            replacement=curator_omission_plan(component,{'_host_curator_omission':{
-                'missing_source_message_ids':sorted(shared)}})
-            replacement['curator_omission_deferrals'][0]['reason']='curator_omission_dependency'
+            stable_ids=sorted({m['id'] for m in component['messages']})
+            entry={'reason':'curator_omission_dependency',
+                   'missing_source_message_ids':[i for i in stable_ids if ('source',i) in shared]}
+            for key,field in (('base','shared_base_event_ids'),('pending','shared_pending_material_ids')):
+                ids=sorted(i for kind,i in shared if kind==key)
+                if ids:entry[field]=ids
+            replacement=_deferred_review(stable_ids,entry)
             plans[index]=(component,replacement,[])
-            deferred.update(stable_ids)
+            deferred.update(links[index])
             changed=True
     return plans
 
 
 def pause_repeated_curator_omission(database,batch,component,output):
+    """Describe the local pause. Only settlement may decide which groups it covers."""
     stable_ids={int(item['id']) for item in component.get('messages') or []}
     with Store(database,read_only=True) as store:
         rows=store.conn.execute(
@@ -810,14 +867,8 @@ def pause_repeated_curator_omission(database,batch,component,output):
     prior=max((len(days) for days in rounds.values()),default=0)
     if prior<2:return
     missing=output['_host_curator_omission']['missing_source_message_ids']
-    reason=f'Curator 在同一审阅范围累计三轮漏项，本轮遗漏原话 {missing}；已暂停，请检查模型输出后重试此批次'
-    result={'status':'paused','batch_id':batch['id'],'reason':reason,'failures':prior+1,
-            'job_id':output['_host_curator_omission']['job_id'],
-            'curator_omission_source_message_ids':missing}
-    with Store(database) as store,store.transaction(immediate=True):
-        store.conn.execute("UPDATE pipeline_batches SET status='paused_failure',result_json=? WHERE id=?",
-                           (encode(result),batch['id']))
-    raise PausedBatch(reason)
+    return {'reason':f'Curator 在同一审阅范围累计三轮漏项，本轮遗漏原话 {missing}。相关材料已暂停，请检查输出后从待办继续。',
+            'failures':prior+1,'job_id':output['_host_curator_omission']['job_id']}
 
 
 def routing_units(messages,assignments):
@@ -1227,6 +1278,8 @@ def accept_curator_omission(database,job_id,error,previous_output,frozen_request
         if request['role']!='event_curator' or not missing or not set(missing).issubset(stable_ids):
             raise ValueError('Host Curator omission record is outside its frozen stable sources')
         output={'_host_curator_omission':{'job_id':job_id,'missing_source_message_ids':missing}}
+        if error.selected_base_ids:
+            output['_host_curator_omission']['base_event_ids']=error.selected_base_ids
         if component.get('adopted_pending_ids'):
             output['_host_curator_omission']['adopt_pending_material_ids']=component['adopted_pending_ids']
         if row['output_json'] and row['output_json']!=encode(output):
@@ -1264,7 +1317,7 @@ def _submit(database,job_id,output):
         if existing_output!=encoded_output:raise Conflict('This job already has a different result')
         return {'status':'unchanged','job_id':job_id}
     try:
-        validate(request,output)
+        validate_model_output(request,output)
     except latest.CuratorCoverageError as error:
         record_attempt(database,job_id,encode(output),str(error))
         if curator_omission_attempts(database,job_id)<2:
@@ -1334,7 +1387,15 @@ def fail_stage(database,batch,job_id,error,*,pause_reason=None):
 def retry_batch(database,batch_id):
     initialize(database)
     with Store(database,read_only=True) as store:
-        retained=store.conn.execute("SELECT id FROM pipeline_pending_materials WHERE batch_id=? AND status='open' AND EXISTS (SELECT 1 FROM pipeline_batches WHERE id=? AND status='waiting_materials')",(batch_id,batch_id)).fetchone()
+        parent=store.conn.execute("SELECT 1 FROM pipeline_batches WHERE id=? AND json_extract(input_json,'$.isolated_groups') IS NOT NULL",(batch_id,)).fetchone()
+        if parent:
+            from .pipeline_groups import retry_parent
+            return retry_parent(database,batch_id)
+        retained=store.conn.execute("""SELECT pm.id FROM pipeline_pending_materials pm
+            JOIN pipeline_batches b ON b.id=pm.batch_id WHERE pm.batch_id=? AND pm.status='open'
+            AND (b.status='waiting_materials' OR (b.status='done' AND EXISTS (
+                SELECT 1 FROM json_each(b.result_json,'$.curator_omission_deferrals') d
+                WHERE json_extract(d.value,'$.pause') IS NOT NULL)))""",(batch_id,)).fetchone()
     if retained:return pending_materials.resume(database,retained['id'])
     with Store(database) as store,store.transaction(immediate=True):
         row=store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(batch_id,)).fetchone()
@@ -1462,7 +1523,11 @@ async def job(database,batch,request,key,runner):
                      'response_format':{'type':'json_object'}}),timeout=policy['timeout_seconds']+20)
                 received=True
                 choice=response['choices'][0]
-                raw=choice['message'].get('content') or ''
+                raw=choice['message'].get('content')
+                if raw is None:raw=''
+                if not isinstance(raw,str):
+                    raw=encode(raw)
+                    raise ValueError('上游返回的 message.content 不是文本，无法读取阶段结果。')
                 if not str(raw).strip():
                     usage=response.get('usage') or {}
                     details=usage.get('completion_tokens_details') or {}
@@ -1480,8 +1545,15 @@ async def job(database,batch,request,key,runner):
                     # prose or a repaired/truncated document. Keep raw for audit.
                     fenced=re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n```',raw.strip(),re.IGNORECASE|re.DOTALL)
                     if fenced:parse_text=fenced.group(1)
-                output=prepare_stage_output(request,json.loads(parse_text))
-                validate(request,output)
+                try:
+                    decoded=json.loads(parse_text)
+                except json.JSONDecodeError as error:
+                    reason=f'模型回复的 JSON 在第 {error.lineno} 行、第 {error.colno} 列无法解析'
+                    if choice.get('finish_reason')=='length':
+                        reason+='，上游报告输出长度已达上限'
+                    raise ValueError(reason+'。') from error
+                output=prepare_stage_output(request,decoded)
+                validate_model_output(request,output)
                 record_attempt(database,identifier,raw,model=model['model'],prompt_chars=prompt_chars)
                 break
             except Exception as error:
@@ -1666,7 +1738,6 @@ def authoritative_skips(component,source_ids):
 
 
 def settle(database,batch,data,routed,plans):
-    with Store(database,read_only=True) as store:pending_materials.assert_targets_available(store.conn,batch['id'],plans)
     arc_linking_enabled=bool(read_settings(database)['assignments'].get('arc_linker'))
     if arc_linking_enabled:
         from ..arc_linking import initialize as initialize_arc_linking
@@ -1738,15 +1809,22 @@ def settle(database,batch,data,routed,plans):
             'missing_images':[entry for component,_,_ in plans for entry in component.get('missing_images',[])],
             'task_snapshot_compacted':True}
     remaining={m['id'] for m in data['messages']}-set(processed)
+    if data.get('isolation_parent'):
+        result['isolation_receipt']={'parent':data['isolation_parent'],'group_id':data['isolation_group_id'],
+                                     'source_ids':sorted(m['id'] for m in data['messages'])}
     result['retained_materials']=bool(remaining)
     compacted_input=encode(data if remaining else compact_batch_snapshot(data))
     with Store(database,read_only=True) as store:
+        if remaining:
+            result['settlement']={'writer_stage':pending_materials.writer_stage(store.conn,batch['id']),
+                                  'reasons':pending_materials.settlement_reasons(plans,remaining)}
         compacted_jobs=[] if remaining else [(encode(compact_job_request(row['request_json'])),row['id']) for row in
                         store.conn.execute('SELECT id,request_json FROM pipeline_jobs WHERE batch_id=?',(batch['id'],))]
     result['task_snapshot_compacted']=not bool(remaining)
     encoded_result=encode(result)
     def finish(conn):
         from .pipeline_recovery import record_routes
+        pending_materials.assert_targets_available(conn,batch['id'],plans)
         record_routes(conn,batch['id'],assignments,preserve_existing=bool(routed.get('recovered_route_sources')))
         for item,detail in zip(items,details):
             key=conn.execute('SELECT item_id FROM fact_events WHERE origin_id=?',(item['origin_id'],)).fetchone()[0]
@@ -1763,7 +1841,28 @@ def settle(database,batch,data,routed,plans):
         saved_ids=[conn.execute('SELECT item_id FROM fact_events WHERE origin_id=?',(item['origin_id'],)).fetchone()[0] for item in items]
         pending_materials.finish_adoptions(conn,plans,processed,saved_ids)
         if remaining:
-            pending_materials.retain(conn,batch,data,remaining,'材料暂缓或 Writer 证据不足；保留切分方案等待补写')
+            reasons = [f'本轮尚有 {len(remaining)} 条原话未结算']
+            reasons.extend(row['pause']['reason'] for row in result['curator_omission_deferrals'] if row.get('pause'))
+            if remaining & deferred:
+                reasons.append(f'{len(remaining & deferred)} 条原话在切分阶段暂缓')
+            for _,plan,_ in plans:
+                for receipt in plan.get('admission_receipts',[]):
+                    if receipt['disposition']=='defer' and remaining.intersection(receipt['source_ids']):
+                        explanation=('普通交流轮次门槛：仍有原话在等回复' if receipt['waiting_reply'] else
+                                     f"普通交流轮次门槛：当前 {receipt['rounds']} 轮完整交流，需要 {receipt['minimum']} 轮")
+                        if explanation not in reasons:reasons.append(explanation)
+            insufficient = {mid for _, _, results in plans for event, written in results
+                            if not written['evidence_sufficient'] and not written.get('no_new_sources') for mid in event['source_message_ids']}
+            covered={mid for entry in result['no_new_source_deferrals'] for mid in entry['defer_source_message_ids']}
+            covered.update(mid for _,_,results in plans for event,written in results
+                           if written.get('no_new_sources') for mid in event['source_message_ids'])
+            if remaining & covered:
+                reasons.append('已有 Event 已涵盖这些原话，未调用 Writer 追加正文')
+            if remaining & insufficient:
+                reasons.append(f'Writer 判断涉及 {len(remaining & insufficient)} 条原话的事件证据不足')
+            if saved_ids:
+                reasons.append(f'同批已保存 {len(saved_ids)} 条事件')
+            pending_materials.retain(conn,batch,data,remaining,'；'.join(reasons))
         else:
             conn.execute("UPDATE pipeline_pending_materials SET status='resolved',resolved_event_ids_json=?,updated_at=? WHERE batch_id=? AND status IN ('open','running')",(encode(saved_ids),now(),batch['id']))
         for request_json,job_id in compacted_jobs:
@@ -1901,7 +2000,7 @@ async def first_event_writer_pass(database,batch,component,plan,index,runner):
         inherited={key for base in component['base_event_candidates']
                    for key in base['source_message_ids']}
         if event['base_event_ids'] and not (set(event['source_message_ids']) & (stable-inherited)):
-            return event,{'evidence_sufficient':False},{'curator_image_transcriptions':[]},[]
+            return event,{'evidence_sufficient':False},{'no_new_sources':True},[]
         owned=[by_id[key] for key in event['source_message_ids']
                if not event.get('append_only') or key in stable - inherited]
         request=request_for(database,batch,'event_writer',messages=owned,event=event,component=component)
@@ -1930,14 +2029,17 @@ async def first_event_writer_pass(database,batch,component,plan,index,runner):
     return results
 
 
-async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repair=False):
+async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repair=False,_isolated_batch=None):
     initialize(database)
-    batch=new_batch(database,include_recent,retry_repair=retry_repair)
-    if not batch:return held_result(database) or {'status':'current','note':'No stable dialogue units are ready.'}
+    batch=_isolated_batch or new_batch(database,include_recent,retry_repair=retry_repair)
+    if not batch:return held_result(database,include_recent=include_recent) or {'status':'current','note':'No stable dialogue units are ready.'}
     data=json.loads(batch['input_json']);plans=[]
     if data.get('runtime_revision')!=runtime_revision():
         return json.loads(batch['result_json'])
     try:
+        from . import pipeline_groups
+        if data.get('isolated_groups'):
+            return await pipeline_groups.advance(database,batch,data,runner)
         if batch['id'].startswith('route:'):
             frozen=router_jobs(database,batch)
             if batch['status']=='needs_repair' and (data.get('routing_evidence_error') or not frozen
@@ -1968,6 +2070,9 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
             elif _component_signature(data.get('components',[]))!=_component_signature(
                     components(database,data,routed,include_materials=False)):
                 raise RoutingRecoveryError('frozen components disagree with routing snapshot')
+        if pipeline_groups.freeze(database,batch,data):
+            return await pipeline_groups.advance(database,batch,data,runner)
+        pause=None
         for index,component in enumerate(data['components']):
             if component.get('base_event_candidate_overflow'):
                 plans.append((component,overflow_plan(component),[]))
@@ -1996,7 +2101,10 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
             component=pending_materials.adopted_component(component,output.get('_host_curator_omission',output))
             if '_host_curator_omission' in output:
                 plan=curator_omission_plan(component,output)
-                pause_repeated_curator_omission(database,batch,component,output)
+                repeated=pause_repeated_curator_omission(database,batch,component,output)
+                if repeated:
+                    plan['curator_omission_deferrals'][0]['pause']=repeated
+                    pause=pause or repeated
                 plans.append((component,plan,[]))
                 continue
             # job() restores its frozen request on resume; use that contract,
@@ -2007,7 +2115,15 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                 persist_transcriptions(database,component['curator_image_transcriptions'])
             plan=latest.normalize_event_curator_output(decision(output),component);event_results=[]
             from .pipeline_admission import apply_gate
+            reviewed=plan['events']
             plan=apply_gate(plan,component)
+            # A gate disposition cannot erase a dependency on a held predecessor.
+            if len(reviewed)!=len(plan['events']):plan['_before_gate']=reviewed
+            # A later component can add a dependency on an earlier one. Keep
+            # the original plan for the final closure, but avoid a known-held Writer.
+            if pause and propagate_curator_omission([*plans,(component,plan,[])])[-1][1].get('curator_omission_deferrals'):
+                plans.append((component,plan,[]))
+                continue
             rewrite_ids={sid for event in plan['events'] if event['action'] in ('rewrite','merge')
                          for sid in event['source_message_ids']}
             if rewrite_ids:
@@ -2033,19 +2149,26 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                             persist_transcriptions(database,reading['curator_image_transcriptions'])
                     request=request_for(database,batch,'event_writer',messages=owned,event=event,component=reading,context_read=True)
                     written=await job(database,batch,request,f'event_writer:{index}:{ordinal}:context',runner)
-                written={key:value for key,value in written.items() if key!='result_or_unfinished'}
+                written={key:value for key,value in written.items() if key not in ('result_or_unfinished','no_new_sources')}
+                if request.get('no_new_sources'):written['no_new_sources']=True
                 written['curator_image_transcriptions']=request.get('curator_image_transcriptions',[])
                 event_results.append((event,written))
             plans.append((component,plan,event_results))
-        return settle(database,batch,data,routed,propagate_curator_omission(plans))
-    except PausedBatch:
+        plans=propagate_curator_omission(plans)
+        if pause and all(plan.get('curator_omission_deferrals') for _,plan,_ in plans):
+            # No independent settlement. Keep the original batch and retry path.
+            return pending_materials.park(database,batch,pause['reason'],group_local_failure=True,omission_pause=pause)
+        return settle(database,batch,data,routed,plans)
+    except PausedBatch as error:
         with Store(database,read_only=True) as store:
             reason=json.loads(store.conn.execute('SELECT result_json FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]).get('reason','模型重试耗尽')
-        return pending_materials.park(database,batch,reason)
+        return pending_materials.park(database,batch,reason,group_local_failure=isinstance(error.__cause__,StageOutputError))
     except AwaitAgent as wait:return wait.task
     except RoutingRecoveryError as error:return mark_needs_repair(database,batch,error)
     except FactEventSettlementBlockedError as error:return pending_materials.park(database,batch,error)
     except ValueError as error:
+        if data.get('isolated_groups'):
+            raise  # A global child failure is not a failed parent model output.
         with Store(database,read_only=True) as store:
             failures=store.conn.execute('SELECT max(f.failures) FROM pipeline_job_failures f JOIN pipeline_jobs j ON j.id=f.job_id WHERE j.batch_id=?',(batch['id'],)).fetchone()[0] or 0
             job_row=store.conn.execute('SELECT id FROM pipeline_jobs WHERE batch_id=? ORDER BY rowid DESC LIMIT 1',(batch['id'],)).fetchone()
@@ -2072,16 +2195,48 @@ async def flush_routes(database):
     with execution(database):return await _flush_routes_frozen(database)
 
 
-def scope_holds(database):
+def _unrouted_holds(conn,seen,include_recent):
+    """Report only chats with another complete unit waiting behind an unrouted reservation."""
+    # Status can run before the first pipeline initialization after an upgrade.
+    if conn.execute("""SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+            ('pipeline_pending_materials','raw_processing','raw_events','pipeline_import_boundaries')""").fetchone()[0]!=4:return
+    current=datetime.now(TZ)
+    watermark=current if include_recent else current.replace(hour=3,minute=0,second=0,microsecond=0)
+    if current<watermark:return
+    cutoff=watermark-timedelta(minutes=20)
+    filters=None
+    for row in conn.execute("""SELECT pm.id,pm.scope,pm.status,pm.batch_id,
+            json_extract(b.input_json,'$.routing_messages[0].source') AS source,
+            json_extract(b.input_json,'$.routing_messages[0].original_session_id') AS session
+            FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id AND b.scope=pm.scope
+            WHERE pm.status IN ('open','running') AND pm.kind='unrouted' ORDER BY pm.id"""):
+        scope=row['scope']
+        if scope in seen or digest(encode([row['source'],row['session']]))[:20]!=scope:continue
+        seen.add(scope)
+        if filters is None:filters=_pending_filters(conn)
+        messages=pending_session_messages(conn,row['source'],row['session'],filters,timing_only=True)
+        for unit in iter_dialogue_units(messages):
+            if not dialogue_unit_is_complete(unit):continue
+            times=[datetime.fromisoformat(m['created_at'].replace('Z','+00:00')) for m in unit]
+            if max(times)>watermark or (not include_recent and times[-1]>cutoff):continue
+            action='已领取，请等待归线完成。' if row['status']=='running' else '尚未归线，请在待办中查看并继续或重归线。'
+            yield {'status':'blocked','hold_status':'unrouted','scope':scope,'batch_id':row['batch_id'],
+                   'pending_id':row['id'],'reason':f"待办 {row['id']} {action}"}
+            break
+
+
+def scope_holds(database,*,include_recent=True):
     with Store(database,read_only=True) as store:
-        return [{**json.loads(row['result_json'] or '{}'),'batch_id':row['id'],
+        holds=[{**json.loads(row['result_json'] or '{}'),'batch_id':row['id'],
                  'scope':row['scope'],'hold_status':row['status']}
                 for row in store.conn.execute("SELECT * FROM pipeline_batches WHERE status IN "
                     "('needs_repair','paused_failure','retry_wait','routing_only') ORDER BY rowid")]
+        holds.extend(_unrouted_holds(store.conn,{h['scope'] for h in holds},include_recent))
+        return holds
 
 
-def held_result(database):
-    holds=scope_holds(database)
+def held_result(database,*,include_recent=True):
+    holds=scope_holds(database,include_recent=include_recent)
     if not holds:return None
     # Keep the actionable repair result compatible with existing manual clients.
     if len(holds)==1 and holds[0].get('status')=='needs_repair':
@@ -2116,13 +2271,8 @@ async def _flush_routes_frozen(database):
         held.update(row[0] for row in store.conn.execute("SELECT scope FROM pipeline_pending_materials WHERE status IN ('open','running') AND kind='unrouted'"))
         frozen=[dict(row) for row in store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE "
                 "b.id LIKE 'route:%' AND b.status IN ('routing_only','retry_wait') AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER)]
-        upload=''
-        if store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='file_imports'").fetchone():
-            upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
-        import_boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
-        import_boundary+=pending_materials.reservation_clause()
         # Read cached rows too, so filtering never invents a different unit start.
-        rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+upload+import_boundary+' ORDER BY r.id')]
+        rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+_pending_filters(store.conn)+' ORDER BY r.id')]
         cached={row[0] for row in store.conn.execute('SELECT raw_id FROM pipeline_routes UNION SELECT raw_id FROM pipeline_route_provenance')}
     for batch in frozen:
         detail=json.loads(batch['result_json'] or '{}')
@@ -2157,7 +2307,7 @@ async def _flush_routes_frozen(database):
                 except RoutingRecoveryError as error:
                     tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                     routing_error=str(error)
-            recent=[task_message(r) for r in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,messages[0]['id'],messages[0]['created_at']))][::-1]
+            recent=_recent_context(store.conn,messages[0])
             data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':config['policy'],'routing_messages':messages,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'recent':recent,'day':current.astimezone(TZ).date().isoformat()}
             if routing_error:data['routing_evidence_error']=routing_error
             key='route:'+digest(encode(data));batch={'id':key,'scope':scope,'input_json':encode(data)}
@@ -2182,7 +2332,7 @@ async def scheduled_advance(database):
     if not read_settings(database)['pipeline']['auto_enabled']:
         return {'status':'auto_paused'}
     from ..work_tasks import execute
-    return await execute(database,'pipeline',lambda:_scheduled_advance(database))
+    return await execute(database,'pipeline',lambda:_scheduled_advance(database),scheduled=True)
 
 
 async def _scheduled_advance(database):
@@ -2194,11 +2344,11 @@ async def _scheduled_advance(database):
     if current.hour<3:return {'status':'waiting_settlement_window'}
     with Store(database,read_only=True) as store:
         row=store.conn.execute('SELECT completed FROM pipeline_schedule WHERE day=?',(day,)).fetchone()
-    held=held_result(database)
+    held=held_result(database,include_recent=False)
     if row and row[0] and not held:return {'status':'settled_today'}
     if held:
         with Store(database) as store:store.conn.execute('INSERT OR REPLACE INTO pipeline_schedule VALUES (?,0)',(day,))
     result=await _advance(database)
-    if result['status']=='current' and not held_result(database):
+    if result['status']=='current' and not held_result(database,include_recent=False):
         with Store(database) as store:store.conn.execute('INSERT OR REPLACE INTO pipeline_schedule VALUES (?,1)',(day,))
     return result

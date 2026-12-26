@@ -13,6 +13,12 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_sqlite_busy(error: sqlite3.Error) -> bool:
+    """Extended SQLite result codes keep the primary code in the low byte."""
+    code = getattr(error, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -118,7 +124,8 @@ class Store:
                manual_surface=True, metadata=None, revision=1, created_at=None,
                updated_at=None):
         timestamp = now()
-        with self.transaction():
+        # Reserve the writer before checking identity against a read snapshot.
+        with self.transaction(immediate=True):
             if self.read(document_id) or self.conn.execute(
                 "SELECT 1 FROM deletions WHERE document_id=?", (document_id,)
             ).fetchone():
@@ -170,7 +177,9 @@ class Store:
         return self.read(document_id)
 
     def set_lifecycle(self, document_id, lifecycle):
-        with self.transaction():
+        # Claim the write transaction before reading: a concurrent index poll
+        # can otherwise commit between this read and UPDATE (BUSY_SNAPSHOT).
+        with self.transaction(immediate=True):
             row = self.read(document_id)
             if row is None:
                 raise KeyError(document_id)

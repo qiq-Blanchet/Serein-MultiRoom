@@ -2412,6 +2412,11 @@ label:has(input:focus-visible) {
 .import-upload span,.import-help { color: #77837d; font-size: .85rem; line-height: 1.7; }
 .import-upload input { max-width: 100%; }
 .import-preview progress { width: 100%; margin-top: 18px; accent-color: #526d61; }
+.import-preview, .import-undo { overflow-wrap: anywhere; }
+.import-undo { margin-top: 18px; padding: 16px 18px; border-inline-start: 3px solid #966443; background: #faf6f1; }
+.import-undo h5 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+.import-undo p { font-size: 14px; line-height: 1.75; margin-block: 6px; }
+.import-undo .settings-actions { margin-top: 14px; }
 .import-preview blockquote { border-left: 2px solid #dce4df; padding-left: 16px; margin: 14px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .import-error { color: #985846; }
 .import-refresh { border: 0; background: transparent; color: #526d61; text-decoration: underline; cursor: pointer; padding: 4px 10px; }
@@ -7616,6 +7621,16 @@ label:has(input:focus-visible) {
 .settings-menu .settings-toggle { padding-block: 16px; }
 @media (prefers-reduced-motion: reduce) { .settings-menu > summary::after { transition: none; } }
 
+.summary-boundary {
+  display: grid; gap: 8px; margin-block: 16px; padding: 14px 16px;
+  border: 1px solid #d6e4ed; border-radius: 6px; background: #f3f8fc;
+  color: #344f63; font-size: 14px; line-height: 1.65;
+}
+.summary-boundary strong { font-weight: 600; }
+.summary-boundary p { margin: 0; font-size: 13px; }
+.settings-panel .summary-boundary .settings-link { margin: 0; color: #365d78; font-size: 14px; text-align: left; }
+.settings-panel .settings-link.settlement-link { min-height: 44px; }
+.pending-material[data-settlement]:focus-visible { outline: 2px solid #657a72; outline-offset: 4px; }
 .pending-materials__notice { padding: 14px 16px; border-left: 3px solid #657a72; background: #f0f4f1; font-size: 13px; line-height: 1.8; }
 .pending-material { padding: 22px 0; border-top: 1px solid var(--line); }
 .pending-material h4, .pending-material-detail h4 { margin: 0 0 12px; font-size: 16px; font-weight: 500; }
@@ -7635,6 +7650,11 @@ label:has(input:focus-visible) {
 .pending-originals article > header { font-size: 12px; line-height: 1.8; color: var(--muted); }
 .pending-originals article > header strong { color: var(--ink); font-weight: 500; }
 .pending-originals summary { cursor: pointer; margin-top: 10px; font-size: 13px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pending-originals[data-selectable="true"] article { padding-inline: 12px; }
+.pending-originals .pending-excluded { background: #f0f4f1; box-shadow: inset 3px 0 #657a72; }
+.pending-exclusion { display: inline-flex; align-items: center; min-height: 44px; gap: 8px; cursor: pointer; font-size: 14px; }
+.pending-exclusion input { width: 18px; height: 18px; margin: 0; accent-color: #365c50; }
+.pending-exclusion:has(:disabled) { cursor: not-allowed; }
 .pending-originals pre, .pending-output { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 13px; line-height: 1.85; }
 .pending-output { max-height: 28rem; overflow-y: auto; padding: 14px; background: #f4f6f4; }
 .import-upload input[type="file"] { max-width: 100%; color: #7d8982; font: inherit; font-size: 12px; }
@@ -7705,3 +7725,23 @@ html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; }
   .settings-panel__body--slides > [role="tabpanel"] { padding: 24px 18px 34px; }
 }
 @media (prefers-reduced-motion: reduce) { .settings-panel__body--slides { scroll-behavior: auto; } }
+#settings-content-imports .import-error button { margin: 4px 6px 4px 0; }
+.conversation-import > .settings-toggle strong { text-wrap: balance; }
+.conversation-import .import-upload span span { white-space: nowrap; font: inherit; color: inherit; }
+.conversation-import .import-upload {
+  position: relative; justify-items: center; text-align: center;
+  padding: 22px 14px; gap: 8px; border-color: #999;
+  color: #242424; background: #fcfcfc;
+}
+.conversation-import .import-upload:not(.is-dragging):has(input:enabled):hover { background: #f1f1f1; }
+.conversation-import .import-upload.is-dragging {
+  border-color: #242424; background: #e7e7e7; box-shadow: inset 0 0 0 1px #242424;
+}
+.conversation-import .import-upload input[type="file"] {
+  position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: inherit;
+}
+.conversation-import .import-upload:focus-within { outline: 2px solid #657a72; outline-offset: 2px; }
+.pending-materials .settings-icon, .conversation-import .settings-icon {
+  display: inline-grid; place-items: center; width: 44px; height: 44px;
+  padding: 0; border: 0; color: #365d78; background: transparent; cursor: pointer;
+}

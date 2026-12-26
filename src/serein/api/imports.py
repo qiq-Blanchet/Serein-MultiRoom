@@ -1,10 +1,13 @@
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, Request, HTTPException
+from functools import partial
+import anyio
+from anyio import to_process
 from pydantic import BaseModel, Field
 from typing import Literal
 import json
-from ..imports import stage, list_imports, initialize_imports, release_imported_originals
+from ..imports import stage, list_imports, initialize_imports, release_imported_originals, undo_import
 from ..core.store import Store
-from ..work_tasks import enqueue, status, pause
+from ..work_tasks import enqueue, read_status, status, pause
 
 
 def routes(settings,auth):
@@ -22,28 +25,70 @@ def routes(settings,auth):
     def preview(body:Upload):
         return stage(settings.database,body.content,body.filename,body.mode,body.tagging)
 
+    @router.post('/v1/imports/inspect')
+    async def inspect_file(body:Upload,request:Request):
+        # Parsing large single JSON values cannot be interrupted inside json.loads.
+        # A disconnected preview can stop its parser without stopping the API process.
+        result=None
+        async with anyio.create_task_group() as group:
+            async def watch_disconnect():
+                while not await request.is_disconnected():
+                    await anyio.sleep(.2)
+                group.cancel_scope.cancel()
+            group.start_soon(watch_disconnect)
+            try:
+                result=await to_process.run_sync(partial(stage,inspect_only=True),settings.database,
+                    body.content,body.filename,body.mode,body.tagging,cancellable=True)
+            except ValueError as exc:
+                result=exc
+            finally:
+                group.cancel_scope.cancel()
+        if isinstance(result,ValueError):raise result
+        if result is None:raise HTTPException(499,'已取消识别')
+        return result
+
+    @router.post('/v1/imports/{identifier}/undo-preview')
+    def preview_undo(identifier:str):
+        return undo_import(settings.database,identifier)
+
+    @router.post('/v1/imports/{identifier}/undo')
+    def undo(identifier:str,body:dict):
+        if body.get('confirm')!=identifier or not isinstance(body.get('preview'),dict):
+            raise ValueError('请核对这份文件的撤销范围后确认。')
+        return undo_import(settings.database,identifier,expected=body['preview'])
+
     @router.get('/v1/imports')
-    def listing():
-        entries=list_imports(settings.database)
-        for entry in entries:
-            entry['task']=status(settings.database,'import:'+entry['id'])
-            with Store(settings.database,read_only=True) as store:
-                choice=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('import-choice:'+entry['id'],)).fetchone()
-            entry['summary_choice']=json.loads(choice[0])['choice'] if choice else None
+    def listing(selected:str|None=None):
+        entries=list_imports(settings.database,selected)
         with Store(settings.database,read_only=True) as store:
+            boundaries=dict(store.conn.execute("""
+                SELECT upload_id,released FROM pipeline_import_boundaries
+                WHERE upload_id IN (SELECT value FROM json_each(?))""",
+                (json.dumps([entry['id'] for entry in entries]),)))
+            # One grouped count per poll, only for released files on this page.
+            released=[key for key,value in boundaries.items() if value]
+            protected=dict(store.conn.execute("""
+                SELECT json_extract(r.metadata_json,'$.import_upload_id') AS upload_id,count(*)
+                FROM raw_processing p JOIN raw_events r ON r.id=p.raw_id
+                WHERE p.outcome='auto_boundary' AND upload_id IN (SELECT value FROM json_each(?))
+                GROUP BY upload_id""",(json.dumps(released),))) if released else {}
+            summaries={key:json.loads(note) for key,note in store.conn.execute(
+                "SELECT name,value_json FROM background_state WHERE name IN (SELECT 'summary:'||value FROM json_each(?))",
+                (json.dumps(released),))}
+            for entry in entries:
+                entry['summary_note']=summaries.get('summary:'+entry['id'])
+                entry['auto_boundary_originals']=protected.get(entry['id'],0)
+                entry['task']=read_status(store,'import:'+entry['id'])
+                choice=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('import-choice:'+entry['id'],)).fetchone()
+                entry['summary_choice']=json.loads(choice[0])['choice'] if choice else None
+                entry['event_boundary_active']=boundaries.get(entry['id'])==0
             tags={row['status']:row['n'] for row in store.conn.execute('SELECT status,COUNT(*) n FROM import_tag_jobs GROUP BY status')}
             failures=[dict(row) for row in store.conn.execute("SELECT document_id,error FROM import_tag_jobs WHERE status='failed' LIMIT 20")]
-            boundaries={row['upload_id'] for row in store.conn.execute('SELECT upload_id FROM pipeline_import_boundaries WHERE released=0')}
-        for entry in entries:
-            entry['event_boundary_active']=entry['id'] in boundaries
         return {'items':entries,'tagging':tags,'tagging_errors':failures}
 
     @router.post('/v1/imports/{identifier}/continue')
     def proceed(identifier:str,body:ImportOptions|None=Body(default=None)):
         initialize_imports(settings.database)
-        with Store(settings.database,read_only=True) as store:
-            if not store.conn.execute('SELECT 1 FROM file_imports WHERE id=?',(identifier,)).fetchone():
-                raise ValueError('找不到导入任务')
         return enqueue(settings.database,'import:'+identifier,{'large_batch':body.large_batch if body else False})
 
     @router.post('/v1/imports/{identifier}/pause')
@@ -58,7 +103,7 @@ def routes(settings,auth):
     def summarize_import(identifier:str):
         receipt=release_imported_originals(settings.database,identifier)
         if receipt['originals']:
-            receipt['task']=enqueue(settings.database,'pipeline',{'include_recent':True},followup_if_running=True)
+            receipt['task']=enqueue(settings.database,'pipeline',{'include_recent':True,'upload_id':receipt['upload_id']})
         return receipt
 
     @router.post('/v1/imports/{identifier}/skip-summary')
@@ -103,12 +148,13 @@ def routes(settings,auth):
                 'SELECT sha256,failures,error FROM pipeline_image_failures WHERE failures>=3 ORDER BY updated_at DESC')]
             quiet=value['status']=='completed' and value.get('stage') in ('settled_today','waiting_settlement_window')
             if (value['status']=='idle' or quiet) and store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='pipeline_jobs'").fetchone():
-                row=store.conn.execute("SELECT j.* FROM pipeline_jobs j JOIN pipeline_batches b ON b.id=j.batch_id WHERE b.status='pending' AND j.output_json IS NULL AND json_extract(j.request_json,'$.role')!='event_evidence' ORDER BY j.rowid LIMIT 1").fetchone()
+                row=store.conn.execute("SELECT j.*,json_extract(b.input_json,'$.summary_upload_id') AS summary_upload_id FROM pipeline_jobs j JOIN pipeline_batches b ON b.id=j.batch_id WHERE b.status='pending' AND j.output_json IS NULL AND json_extract(j.request_json,'$.role')!='event_evidence' ORDER BY j.rowid LIMIT 1").fetchone()
                 if row:
                     from ..deployment import task_model, read_settings
                     request=json.loads(row['request_json'])
                     ready=read_settings(settings.database)['pipeline']['execution_mode']=='agent' or not task_model(settings.database,request['role'])
                     task={'status':'awaiting_agent','job_id':row['id'],'role':request['role'],'request':request}
+                    if row['summary_upload_id']:task['upload_id']=row['summary_upload_id']
                     value.update(status='awaiting_agent' if ready else 'interrupted',stage=request['role'],
                         job_id=row['id'],batch_id=row['batch_id'],result=task if ready else None,
                         completed=store.conn.execute("SELECT count(*) FROM pipeline_jobs WHERE batch_id=? AND output_json IS NOT NULL AND json_extract(request_json,'$.role')!='event_evidence'",(row['batch_id'],)).fetchone()[0],
@@ -129,7 +175,19 @@ def routes(settings,auth):
     @router.get('/v1/pipeline/pending/{pending_id}')
     def pending_detail(pending_id:int):
         from ..extensions.pipeline_pending import detail
-        return detail(settings.database,pending_id)
+        from ..extensions.pipeline_recovery import preview_ignore_units
+        from ..extensions.pending_resolution import preview
+        item=detail(settings.database,pending_id)
+        if resolution:=preview(settings.database,item):
+            item['resolution']=resolution
+        elif units:=preview_ignore_units(settings.database,item):
+            item['ignore_units']=units
+        return item
+
+    @router.post('/v1/pipeline/resolve-pending')
+    def resolve_pending(body:dict):
+        from ..extensions.pending_resolution import resolve
+        return resolve(settings.database,body.get('pending_id'),body.get('revision'),body.get('confirm'))
 
     @router.post('/v1/pipeline/resume-pending')
     async def resume_pending(body:dict):
@@ -137,6 +195,19 @@ def routes(settings,auth):
         from ..work_tasks import execute
         pending_id=body.get('pending_id');replan=body.get('replan',False)
         if type(pending_id) is not int or type(replan) is not bool:raise ValueError('待办编号与重新切分选项无效')
+        if body.keys()-{'pending_id','replan'}:
+            from ..extensions.pipeline_recovery import _rebuild
+            ids=body.get('ignore_source_ids')
+            if (body.keys()-{'pending_id','batch_id','ignore_source_ids','confirm','replan'} or replan
+                    or body.get('confirm')!='IGNORE_PIPELINE_ORIGINALS'
+                    or not isinstance(body.get('batch_id'),str) or not body['batch_id']
+                    or not isinstance(ids,list) or not ids or any(type(i) is not int or i<1 for i in ids)
+                    or len(set(ids))!=len(ids)):
+                raise ValueError('请核对本次要忽略的问答并明确确认')
+            async def ignore():
+                return _rebuild(settings.database,body['batch_id'],recovery_action='ignore',
+                                resume_pending_id=pending_id,ignore_source_ids=ids)
+            return await execute(settings.database,'pipeline',ignore)
         async def operation():return resume(settings.database,pending_id,replan=replan)
         return await execute(settings.database,'pipeline',operation)
 

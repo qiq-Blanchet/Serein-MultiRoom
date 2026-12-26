@@ -86,7 +86,8 @@ def test_null_final_result_after_one_context_read(settings,monkeypatch,role):
 
 
 @pytest.mark.parametrize('mode',['agent','api'])
-def test_three_stage_image_chain_preserves_bytes_transcription_and_raw_sources(settings,monkeypatch,mode):
+@pytest.mark.parametrize('vision_task',['image_transcription','track_router'])
+def test_three_stage_image_chain_preserves_bytes_transcription_and_raw_sources(settings,monkeypatch,mode,vision_task):
     import base64
     import hashlib
     from serein.compat.raw_archive import raw_archive
@@ -95,7 +96,7 @@ def test_three_stage_image_chain_preserves_bytes_transcription_and_raw_sources(s
          'metadata':{'attachments':[{'kind':'image','url':PNG}]}},
         {'source_event_id':'reply','session_id':'one','role':'assistant','text':'Agreed','created_at':'2025-01-01T00:01:00Z'}],source='synthetic')
     save_settings(settings.database,{'models':[{'id':'local','model':'synthetic','base_url':'http://127.0.0.1:9/v1'}],
-        'assignments':{role:'local' for role in p.ROLES},'pipeline':{'execution_mode':mode}})
+        'assignments':{role:'local' for role in (*p.ROLES,vision_task)},'pipeline':{'execution_mode':mode}})
     seen=[];sha=hashlib.sha256(base64.b64decode(PNG.split(',')[1])).hexdigest()
     def check(request):
         role=request['role'];seen.append(request['execution']['task'])
@@ -133,14 +134,15 @@ def test_three_stage_image_chain_preserves_bytes_transcription_and_raw_sources(s
         return {'choices':[{'message':{'content':json.dumps(result)}}]}
     monkeypatch.setattr('serein.model_runtime.complete',complete)
     result=asyncio.run(p.advance(settings.database,include_recent=True))
+    expected=['track_router',vision_task,'event_curator','event_writer']
     if mode=='agent':
-        for task in ['track_router','image_transcription','event_curator','event_writer']:
+        for task in expected:
             assert result['request']['execution']['task']==task
             output=check(result['request'])
             p.submit(settings.database,result['job_id'],output)
             result=asyncio.run(p.advance(settings.database,include_recent=True))
     assert result['events']==1 and result['processed_originals']==2
-    assert seen==['track_router','image_transcription','event_curator','event_writer']+(['event_writer'] if mode=='api' else [])
+    assert seen==expected+(['event_writer'] if mode=='api' else [])
     with Store(settings.database,read_only=True) as store:
         details=json.loads(store.conn.execute('SELECT details_json FROM pipeline_event_details').fetchone()[0])
         assert 'evidence' not in details and details['curator_image_transcriptions'][0]['sha256']==sha

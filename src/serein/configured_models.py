@@ -12,6 +12,10 @@ _prepare_lock = threading.Lock()
 _resources = Path(__file__).parent / 'resources'
 
 
+class EmbeddingPreparationRequired(ValueError):
+    """The selected model needs explicit preparation before indexing."""
+
+
 def recall_resource_version():
     """Changing published examples or gates requires explicit re-preparation."""
     return hashlib.sha256(b''.join((_resources/name).read_bytes() for name in
@@ -41,7 +45,7 @@ def effective_settings(settings, *, preparing=False):
         if not preparing:
             ready=json.loads((root/'ready.json').read_text('utf-8')) if (root/'ready.json').is_file() else {}
             if ready.get('recall_resources') != recall_resource_version() or not (root/'scope.sqlite').is_file() or not (root/'policy.json').is_file():
-                raise ValueError('Prepare the selected embedding model in Settings before recall or indexing')
+                raise EmbeddingPreparationRequired('Prepare the selected embedding model in Settings before recall or indexing')
         changes.update(index=root/'index.sqlite',
             embedding={'endpoint':embedding['base_url']+'/embeddings','api_key':embedding.get('api_key',''),
                        **({'tokenizer':embedding['tokenizer']} if embedding.get('tokenizer') else {})},
@@ -67,6 +71,9 @@ def memory_status(settings):
         if not (effective.embedding and effective.reranker and effective.index
                 and effective.index.is_file() and effective.recall.get('routing_file')):
             return {'ready':False,'stage':stage,'reason':'memory_not_prepared'}
+        from .recall.lifecycle import reconcile_deleted
+        stage='index_lifecycle'
+        reconcile_deleted(effective)
         from .adapters.embedding import EmbeddingClient
         from .compat.publication import recall_policy_data
         from .recall.routing import validate_routes

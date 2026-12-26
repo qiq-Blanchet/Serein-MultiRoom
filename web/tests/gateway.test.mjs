@@ -21,6 +21,7 @@ test('gateway separates web auth from API auth, saves settings and streams respo
   const record=password=>JSON.stringify({username:'test',salt,hash:scryptSync(password,Buffer.from(salt,'hex'),32).toString('hex')});
   writeFileSync(join(dir,'auth.json'),record('password-one'));writeFileSync(join(dir,'token'),'synthetic-api-key');
   const requests=[];
+  const inspecting=Promise.withResolvers(),disconnected=Promise.withResolvers();
   const core=http.createServer((req,res)=>{
     if(['/live','/health'].includes(req.url)){requests.push({path:req.url});res.setHeader('Content-Type','application/json');res.end('{"status":"ok"}');return;}
     requests.push({path:req.url,auth:req.headers.authorization,method:req.method,forwardedHost:req.headers['x-forwarded-host'],forwardedProto:req.headers['x-forwarded-proto'],protocol:req.headers['mcp-protocol-version']});
@@ -34,6 +35,9 @@ test('gateway separates web auth from API auth, saves settings and streams respo
         res.writeHead(200,{'Content-Type':'application/json'});res.end('{"status":"ok"}');
       });return;
     }
+    if(req.url==='/v1/imports/inspect'){
+      req.resume();res.once('close',disconnected.resolve);inspecting.resolve();return;
+    }
     if(req.url==='/api/hook/recall'){
       let raw='';req.on('data',chunk=>raw+=chunk);req.on('end',()=>{
         const body=JSON.parse(raw||'{}');requests.push({path:req.url,body});
@@ -45,7 +49,7 @@ test('gateway separates web auth from API auth, saves settings and streams respo
       if(req.url==='/diaries/999999'){res.statusCode=404;res.end('{"message":"Synthetic diary missing"}');return;}
       res.end('{"status":"deleted","recoverable":true}');return;
     }
-    if(['/api/fact-events/status','/api/fact-events/delete','/api/buckets/delete','/v1/tools/call','/v1/pipeline/rebuild','/v1/pipeline/retry-image','/v1/pipeline/retry-batch','/v1/pipeline/recovery-preview','/v1/pipeline/skip-batch','/v1/pipeline/rebatch','/v1/pipeline/resume-pending'].includes(req.url)){
+    if(['/api/fact-events/status','/api/fact-events/delete','/api/buckets/delete','/v1/tools/call','/v1/pipeline/rebuild','/v1/pipeline/retry-image','/v1/pipeline/retry-batch','/v1/pipeline/recovery-preview','/v1/pipeline/skip-batch','/v1/pipeline/rebatch','/v1/pipeline/resume-pending','/v1/pipeline/resolve-pending'].includes(req.url)){
       let raw='';req.on('data',chunk=>raw+=chunk);req.on('end',()=>{
         const body=JSON.parse(raw);requests.push({path:req.url,body});
         const payload=req.url==='/api/fact-events/status'
@@ -272,7 +276,8 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     for(const [action,body] of [['recovery-preview',{batch_id:'pipeline:synthetic',max_input_chars:5000}],
       ['skip-batch',{batch_id:'pipeline:synthetic',confirm:'SKIP_PIPELINE_BATCH'}],
       ['rebatch',{batch_id:'pipeline:synthetic',confirm:'REBATCH_PIPELINE_BATCH',max_input_chars:5000}],
-      ['resume-pending',{pending_id:17,replan:false}]]){
+      ['resume-pending',{pending_id:17,replan:false}],
+      ['resolve-pending',{pending_id:17,revision:'snapshot',confirm:'RESOLVE_PROCESSED_PENDING'}]]){
       assert.equal((await fetch(base+'/__serein/pipeline/'+action,{method:'POST',headers:postHeaders,body:JSON.stringify(body)})).status,200);
       assert.ok(requests.some(r=>r.path==='/v1/pipeline/'+action&&JSON.stringify(r.body)===JSON.stringify(body)));
       assert.equal((await fetch(base+'/__serein/pipeline/'+action,{method:'POST',headers:{...postHeaders,Origin:'https://foreign.invalid'},body:JSON.stringify(body)})).status,403);
@@ -287,7 +292,14 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     assert.equal((await fetch(base+'/__serein/pipeline/retry-batch',{method:'POST',headers:{...postHeaders,Origin:'https://foreign.invalid'},body:JSON.stringify(batchRetry)})).status,403);
     assert.equal((await fetch(base+'/__serein/pipeline/retry-image',{method:'POST',headers:{...postHeaders,Origin:'https://foreign.invalid'},body:JSON.stringify(imageRetry)})).status,403);
     const upload='upload%3A'+'a'.repeat(64);
-    for (const action of ['summarize','skip-summary','include-in-events']) {
+    assert.equal((await fetch(base+'/__serein/imports?selected='+upload+'&unused=1',{headers:auth})).status,200);
+    assert.ok(requests.some(r=>r.path==='/v1/imports?selected='+upload&&r.method==='GET'));
+    const controller=new AbortController();
+    const inspectingFile=fetch(base+'/__serein/imports/inspect',{method:'POST',headers:postHeaders,body:'{}',signal:controller.signal});
+    await inspecting.promise;controller.abort();
+    await assert.rejects(inspectingFile,{name:'AbortError'});
+    await disconnected.promise;
+    for (const action of ['summarize','skip-summary','include-in-events','undo-preview','undo']) {
       const path='/__serein/imports/'+upload+'/'+action;
       assert.equal((await fetch(base+path,{method:'POST',headers:postHeaders,body:'{}'})).status,200);
       assert.ok(requests.some(r=>r.path==='/v1/imports/'+upload+'/'+action&&r.method==='POST'&&r.auth==='Bearer synthetic-api-key'));

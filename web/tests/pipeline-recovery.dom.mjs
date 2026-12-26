@@ -40,7 +40,11 @@ globalThis.fetch=async(url,options={})=>{
   else if(url.endsWith('/rebatch'))result={status:'rebatched',batches:2};
   else if(url.endsWith('/rebuild'))result={status:'rebuilt'};
   else if(url.endsWith('/retry-batch'))result={status:'resumed'};
-  else if(url.endsWith('/next'))result={status:'queued',stage:'queued'};
+  else if(url.endsWith('/restore-auto-boundary'))result={status:'restored',restored_originals:17};
+  else if(url.endsWith('/next')){
+    if(state.failQueue)throw new Error('queue unavailable');
+    result={status:'queued',stage:'queued'};
+  }
   else assert.equal(url,'/__serein/pipeline/status');
   return {ok:true,json:async()=>structuredClone(result)};
 };
@@ -55,7 +59,7 @@ const output=await build({stdin:{contents:`import React,{act} from 'react';impor
 const bundle=join(directory,'bundle.mjs');await writeFile(bundle,output.outputFiles[0].text);
 const {act,mount}=await import(pathToFileURL(bundle));
 const wait=()=>new Promise(resolve=>setTimeout(resolve,20));
-const button=text=>[...document.querySelectorAll('button')].find(node=>node.textContent.trim()===text);
+const button=text=>[...document.querySelectorAll('button')].find(node=>(node.getAttribute("aria-label")||node.textContent.trim())===text);
 async function render(value){
   if(root)await act(async()=>{root.unmount();root=null;await wait();});
   state=value;requests.length=0;
@@ -67,6 +71,28 @@ function held(kind='routing_evidence'){
   return {status:'needs_repair',stage:'needs_repair',result:{status:'needs_repair',batch_id:'batch-synthetic',repair_kind:kind,reason:'synthetic hold'},
     blocked_scopes:[{batch_id:'batch-synthetic',scope:'synthetic',hold_status:'needs_repair',repair_kind:kind,reason:'synthetic hold'}]};
 }
+
+test('waiting for an agent explains both ways forward without restarting the job',async()=>{
+  await render({status:'awaiting_agent',stage:'awaiting_agent',result:{role:'track_router'}});
+  assert.match(document.body.textContent,/不会启动执行器.*下载任务.*提交 JSON.*摘要页.*API/);
+  assert(button('下载 agent 任务'));
+  assert(!requests.some(row=>row.url.endsWith('/next')));
+  await render({status:'running',stage:'track_router'});
+  assert.doesNotMatch(document.body.textContent,/不会启动执行器/);
+});
+
+test('an upgraded isolated parent keeps rebuild confirmation scoped to that parent',async()=>{
+  const value=held('runtime_contract');
+  value.result.batch_id='pipeline:isolated-parent';
+  value.blocked_scopes[0].batch_id='pipeline:isolated-parent';
+  value.blocked_scopes.push({...value.blocked_scopes[0],batch_id:'pipeline:group:failed-child'});
+  await render(value);
+  await click(button('\u67e5\u770b\u91cd\u5efa\u786e\u8ba4'));
+  assert(!requests.some(row=>row.url.endsWith('/rebuild')));
+  await click(button('\u786e\u8ba4\u4f5c\u5e9f\u65e7\u8ba1\u5212\u5e76\u91cd\u65b0\u5f52\u7ebf'));
+  assert.deepEqual(requests.find(row=>row.url.endsWith('/rebuild')).body,
+    {batch_id:'pipeline:isolated-parent',confirm:'REBUILD_PIPELINE_BATCH'});
+});
 
 test('runtime contract explains the hold and requires explicit rebuild confirmation',async()=>{
   await render(held('runtime_contract'));
@@ -115,6 +141,18 @@ test('image history stays collapsed and a paused batch still has its own recover
     {batch_id:'old-batch',reason:'每张输入图片必须恰有一份 image_transcriptions 转录'}]});
   assert.doesNotMatch(document.body.textContent,/image_transcriptions/);
   assert.match(button('重试此批次').closest('p').textContent,/本批已暂停.*转录条数/);
+});
+test('a zero-Event result links directly to the retained explanation',async()=>{
+  await render({status:'completed',stage:'current',result:{events:0,batch_id:'held-text',deferred:2},pending_materials:[
+    {id:9,batch_id:'other',status:'open',kind:'writing',originals:2,original_chars:50,
+      settlement:{writer_stage:'not_started',reasons:[]}},
+    {id:7,batch_id:'held-text',status:'open',kind:'writing',originals:2,original_chars:50,
+      settlement:{writer_stage:'returned',reasons:[{source_ids:[1,2],reason:'Writer 认为证据不足。'}]}}]});
+  await click(button('查看暂缓原因和 Writer 进度'));
+  assert.equal(document.activeElement.getAttribute('aria-label'),'待办 7');
+  assert.match(document.activeElement.textContent,/本批已收到 Writer 返回/);
+  assert.doesNotMatch(document.body.textContent,/0 条事件提案涉及已有内容保护/);
+  assert.equal(requests.filter(item=>item.body).length,0);
 });
 test('each runtime hold is explained when ordinary and runtime repairs coexist',async()=>{
   const value=held();value.blocked_scopes.push({batch_id:'runtime-second',scope:'other',hold_status:'needs_repair',repair_kind:'runtime_contract',reason:'synthetic old version'});
@@ -196,6 +234,15 @@ test('the upper skip button closes an already processed todo using the skip-spec
   assert.equal(document.querySelector('[aria-label="待办 17"]'),null);
   assert(document.querySelector('[aria-label="待办 18"]'));
   assert.match(document.body.textContent,/已从待办.*移除/);
+});
+
+test('a failed queue request keeps the successful recovery receipt',async()=>{
+  await render({status:'idle',auto_boundary_originals:17,failQueue:true});
+  await click(button('恢复并整理这批原话'));
+  assert(!requests.some(item=>item.url.endsWith('/restore-auto-boundary')));
+  await click(button('确认恢复并整理'));
+  assert.deepEqual(requests.find(item=>item.url.endsWith('/restore-auto-boundary')).body,{confirm:'RESTORE_AUTO_BOUNDARY'});
+  assert.match(document.body.textContent,/17 条.*排队请求失败.*queue unavailable/);
 });
 after(async()=>{
   if(root)await act(async()=>root.unmount());

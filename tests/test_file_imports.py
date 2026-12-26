@@ -22,6 +22,423 @@ def messages(count=2):
     return {'id':'original-session','messages':[{'id':f'm{i}','role':'user' if i%2==0 else 'assistant',
         'content':f'  original {i}\n','timestamp':1700000000+i} for i in range(count)]}
 
+
+def test_cancel_inspection_and_undo_partial_import(settings):
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+    body={'filename':'history.json','content':json.dumps(messages(5))}
+    with client:
+        response=client.post('/v1/imports/inspect',json=body)
+        assert response.status_code==200,response.text
+        preview=response.json()
+        assert preview['unstaged'] and preview['total']==5
+        assert client.get('/v1/imports').json()['items']==[]
+        assert client.post('/v1/imports/inspect',json={**body,'content':'{'}).status_code==400
+    first=stage(settings.database,json.dumps(messages(1)),'earlier.json','auto',False)
+    advance_import(settings,first['id'])
+    job=client.post('/v1/imports/preview',json=body).json()
+    key=job['id'];path='/v1/imports/'+key
+    advance_import(settings,key,batch_size=3)
+    scope=client.post(path+'/undo-preview').json()
+    assert (scope['originals'],scope['duplicate'],scope['remaining'])==(2,1,2)
+    assert client.post(path+'/undo',json={}).status_code==400
+    client.post(path+'/continue')
+    assert client.post(path+'/undo',json={'confirm':key,'preview':scope}).status_code==400
+    client.post(path+'/pause')
+    advance_import(settings,key,batch_size=1)
+    assert client.post(path+'/undo',json={'confirm':key,'preview':scope}).status_code==400
+    scope=client.post(path+'/undo-preview').json()
+    assert scope['originals']==3
+    assert client.post(path+'/undo',json={'confirm':key,'preview':scope}).json()==scope
+    assert client.post(path+'/continue').status_code==400
+    with Store(settings.database) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==1
+        assert store.conn.execute('SELECT count(*) FROM file_import_entries WHERE upload_id=?',(key,)).fetchone()[0]==0
+        store.conn.execute("INSERT INTO raw_events_fts(raw_events_fts,rank) VALUES ('integrity-check',1)")
+    stage(settings.database,body['content'],body['filename'],'auto',False)
+    again=advance_import(settings,key)
+    assert (again['inserted'],again['duplicate'])==(4,1)
+
+
+def test_undo_matches_archived_text_after_whitespace_and_client_cleanup(settings):
+    from serein.imports import undo_import
+    db=settings.database
+    data=messages(3)
+    for row,text in zip(data['messages'],['Hello  there','\n  hello\n\n\nthere   ','before<attachment>skip</attachment>after']):
+        row['content']=text
+    content=json.dumps(data)
+    key=stage(db,content,'spaces.json','auto',False)['id']
+    advance_import(settings,key)
+    with Store(db,read_only=True) as store:
+        rows=store.conn.execute('SELECT id,text FROM raw_events ORDER BY id').fetchall()
+        assert [row['text'] for row in rows]==['Hello there','hello\n\nthere','beforeafter']
+    scope=undo_import(db,key)
+    assert scope['original_ids']==[row['id'] for row in rows] and scope['scene_ids']==[]
+    assert scope['originals']==3 and scope['kept']==0
+    undo_import(db,key,expected=scope)
+    with Store(db,read_only=True) as store:
+        assert not store.conn.execute('SELECT 1 FROM raw_events').fetchone()
+    stage(db,content,'spaces.json','auto',False)
+    result=advance_import(settings,key)
+    assert (result['inserted'],result['duplicate'])==(3,0)
+
+
+def test_undo_preserves_shared_and_bound_originals(settings):
+    from serein.imports import undo_import
+    from serein.core.store import encode
+    first=stage(settings.database,json.dumps(messages(4)),'a.json','auto',False)
+    advance_import(settings,first['id'])
+    other=stage(settings.database,json.dumps(messages(1)),'b.json','auto',False)
+    advance_import(settings,other['id'])
+    with Store(settings.database) as store:
+        originals=store.conn.execute('SELECT * FROM raw_events ORDER BY id').fetchall()
+        bound=originals[1]
+        source=store.add_source(encode([bound['source'],bound['session_id'],bound['source_event_id']]),bound['text'])
+        store.create('example','scene','标题','正文')
+        store.bind('example',source)
+    scope=undo_import(settings.database,first['id'])
+    assert (scope['originals'],scope['kept'])==(2,2)
+    undo_import(settings.database,first['id'],expected=scope)
+    with Store(settings.database) as store:
+        assert [r[0] for r in store.conn.execute('SELECT id FROM raw_events ORDER BY id')]==[r['id'] for r in originals[:2]]
+    second_scope=undo_import(settings.database,other['id'])
+    assert (second_scope['originals'],second_scope['duplicate'])==(1,0)
+    undo_import(settings.database,other['id'],expected=second_scope)
+
+
+def test_undo_does_not_admit_archived_rows_via_a_released_duplicate(settings):
+    from serein.imports import release_imported_originals,undo_import
+    db=settings.database
+    first=stage(db,json.dumps(messages(4)),'first.json','auto',False)['id']
+    advance_import(settings,first)
+    other=messages(6)
+    other['messages']=other['messages'][:2]+other['messages'][4:]
+    second=stage(db,json.dumps(other),'second.json','auto',False)['id']
+    advance_import(settings,second)
+    release_imported_originals(db,second)
+    with Store(db) as store:
+        store.conn.execute("UPDATE raw_events SET text='edited' WHERE id=3")
+        store.conn.execute("INSERT INTO raw_processing VALUES (3,'before','auto_boundary')")
+        store.conn.execute("UPDATE raw_events SET text='edited again' WHERE id=4")
+    scope=undo_import(db,first)
+    assert scope['originals']==0 and scope['kept']==4
+    undo_import(db,first,expected=scope)
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute("SELECT count(*) FROM raw_processing WHERE outcome='archived_only'").fetchone()[0]==4
+        assert [r[0] for r in store.conn.execute('SELECT text FROM raw_events WHERE id IN (3,4) ORDER BY id')]==['edited','edited again']
+    assert router_texts(asyncio.run(advance(db,include_recent=True)))==['  original 4\n','  original 5\n']
+
+
+def test_undo_keeps_messages_frozen_in_pending_event(settings):
+    from serein.imports import release_imported_originals,undo_import
+    key=stage(settings.database,json.dumps(messages(4)),'pending.json','auto',False)['id']
+    advance_import(settings,key)
+    release_imported_originals(settings.database,key)
+    task=asyncio.run(advance(settings.database,include_recent=True))
+    scope=undo_import(settings.database,key)
+    assert task.get('job_id') and scope['kept']==4 and scope['originals']==0
+    undo_import(settings.database,key,expected=scope)
+    with Store(settings.database) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==4
+        assert store.conn.execute('SELECT count(*) FROM pipeline_jobs WHERE id=?',(task['job_id'],)).fetchone()[0]==1
+
+
+@pytest.mark.parametrize('state',['open','running'])
+def test_undo_does_not_reassign_a_pending_items_frozen_originals(settings,state):
+    from serein.imports import release_imported_originals,undo_import
+    from serein.extensions.pipeline_pending import retain
+    db=settings.database
+    key=stage(db,json.dumps(messages(4)),'first.json','auto',False)['id']
+    advance_import(settings,key)
+    duplicate=stage(db,json.dumps(messages(2)),'other.json','auto',False)['id']
+    advance_import(settings,duplicate)
+    release_imported_originals(db,key)
+    task=asyncio.run(advance(db,include_recent=True))
+    preview=undo_import(db,key)
+    with Store(db) as store:
+        batch=store.conn.execute("""SELECT b.* FROM pipeline_batches b JOIN pipeline_jobs j
+            ON b.id=j.batch_id WHERE j.id=?""",(task['job_id'],)).fetchone()
+        retain(store.conn,batch,json.loads(batch['input_json']),[1,2],'test')
+        store.conn.execute('UPDATE pipeline_pending_materials SET status=?',(state,))
+    with pytest.raises(ValueError,match='待办'):
+        undo_import(db,key)
+    with pytest.raises(ValueError,match='待办'):
+        undo_import(db,key,expected=preview)
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute("SELECT json_extract(metadata_json,'$.import_upload_id') FROM raw_events WHERE id=1").fetchone()[0]==key
+        assert store.conn.execute('SELECT duplicate FROM file_imports WHERE id=?',(duplicate,)).fetchone()[0]==2
+
+
+def test_undo_operit_preserves_edits_and_reimports_archived_scene(settings):
+    from serein.imports import undo_import
+    data=operit()
+    data['memories']+=operit('second','other')['memories']
+    content=json.dumps(data)
+    key=stage(settings.database,content,'scenes.json','operit',True)['id']
+    assert advance_import(settings,key)['inserted']==2
+    with Store(settings.database) as store:
+        edited=store.conn.execute('SELECT id FROM documents ORDER BY rowid LIMIT 1').fetchone()[0]
+        store.revise(edited,expected_revision=1,title='编辑后',body_md='新的正文')
+    scope=undo_import(settings.database,key)
+    assert (scope['archived_scenes'],scope['kept'])==(1,1)
+    undo_import(settings.database,key,expected=scope)
+    with Store(settings.database) as store:
+        assert store.read(edited)['lifecycle']=='active'
+        assert store.conn.execute("SELECT count(*) FROM documents WHERE lifecycle='archived'").fetchone()[0]==1
+    stage(settings.database,content,'scenes.json','operit',True)
+    result=advance_import(settings,key)
+    assert (result['inserted'],result['failed'])==(1,1)
+    with Store(settings.database) as store:
+        assert store.conn.execute("SELECT count(*) FROM documents WHERE lifecycle='active'").fetchone()[0]==2
+
+
+def test_undo_legacy_operit_transfers_shared_scene(settings):
+    from serein.imports import undo_import
+    content=json.dumps(operit())
+    owner=stage(settings.database,content,'first.json','auto',False)['id']
+    advance_import(settings,owner)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE file_import_entries SET entry_json=json_remove(entry_json,'$.scene_inserted')")
+    other=stage(settings.database,content+' ','second.json','auto',False)['id']
+    assert advance_import(settings,other)['duplicate']==1
+    scope=undo_import(settings.database,owner)
+    assert (scope['archived_scenes'],scope['kept'])==(0,1)
+    undo_import(settings.database,owner,expected=scope)
+    scope=undo_import(settings.database,other)
+    assert (scope['archived_scenes'],scope['duplicate'])==(1,0)
+    undo_import(settings.database,other,expected=scope)
+
+
+@pytest.mark.parametrize('protection',['favorite','user','assistant','resume'])
+def test_undo_preserves_later_scene_selections_and_annotations(settings,protection):
+    from serein.core.personal import Personal
+    from serein.imports import undo_import
+    data=operit()
+    data['memories']+=operit('second','other')['memories']
+    key=stage(settings.database,json.dumps(data),'two.json','operit',False)['id']
+    advance_import(settings,key)
+    previous=undo_import(settings.database,key)
+    assert previous['archived_scenes']==2
+    with Store(settings.database,read_only=True) as store:
+        first,second=[r[0] for r in store.conn.execute("SELECT id FROM documents ORDER BY rowid")]
+    if protection=='favorite':
+        Personal(settings.database).save('favorite',second,{'favorite':True},document_id=second)
+    elif protection=='resume':
+        save_settings(settings.database,{'resume':{'selected_memories':True,'selected_ids':[second]}})
+    else:
+        Personal(settings.database).annotate(second,'合成批注',role=protection)
+    with pytest.raises(ValueError,match='重新查看撤销范围'):
+        undo_import(settings.database,key,expected=previous)
+    with Store(settings.database,read_only=True) as store:
+        assert store.read(first)['lifecycle']==store.read(second)['lifecycle']=='active'
+    current=undo_import(settings.database,key)
+    assert (current['archived_scenes'],current['kept'])==(1,1)
+    undo_import(settings.database,key,expected=current)
+    with Store(settings.database,read_only=True) as store:
+        assert store.read(first)['lifecycle']=='archived'
+        assert store.read(second)['lifecycle']=='active'
+
+
+def test_undo_rejects_same_count_after_favorite_moves_to_another_scene(settings):
+    from serein.core.personal import Personal
+    from serein.imports import undo_import
+    db=settings.database
+    data=operit()
+    data['memories']+=operit('second','other')['memories']
+    key=stage(db,json.dumps(data),'two.json','operit',False)['id']
+    advance_import(settings,key)
+    first,second=undo_import(db,key)['scene_ids']
+    personal=Personal(db)
+    personal.save('favorite',first,{'favorite':True},document_id=first)
+    before=undo_import(db,key)
+    assert before['scene_ids']==[second] and before['original_ids']==[]
+    personal.save('favorite',first,{'favorite':False},document_id=first,expected_revision=1)
+    personal.save('favorite',second,{'favorite':True},document_id=second)
+    after=undo_import(db,key)
+    assert after['archived_scenes']==before['archived_scenes']==1 and after['scene_ids']==[first]
+    with pytest.raises(ValueError,match='重新查看撤销范围'):
+        undo_import(db,key,expected=before)
+    with Store(db,read_only=True) as store:
+        assert store.read(first)['lifecycle']==store.read(second)['lifecycle']=='active'
+    undo_import(db,key,expected=after)
+    with Store(db,read_only=True) as store:
+        assert store.read(first)['lifecycle']=='archived' and store.read(second)['lifecycle']=='active'
+
+
+def test_undo_cannot_detach_a_queued_file_or_an_agent_handoff(settings):
+    from serein.imports import undo_import
+    from serein.work_tasks import execute, status, work
+    db=settings.database
+    client=TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
+    files=[]
+    for name in ('first','second'):
+        key=stage(db,json.dumps({**messages(),'id':name}),name+'.json','auto',False)['id']
+        advance_import(settings,key)
+        preview=undo_import(db,key)
+        files.append((key,preview))
+        client.post('/v1/imports/'+key+'/summarize',json={}).raise_for_status()
+    for key,preview in files:
+        with pytest.raises(ValueError,match='排队或整理'):
+            undo_import(db,key,expected=preview)
+    for key,_ in files:
+        queued=status(db,'pipeline')
+        result=asyncio.run(execute(db,'pipeline',lambda:work(settings,'pipeline',queued['arguments']),queued_id=queued['run_id']))
+        assert result['upload_id']==key and result['status']=='awaiting_agent'
+    for key,preview in files:
+        with pytest.raises(ValueError,match='单文件摘要'):
+            undo_import(db,key)
+        with pytest.raises(ValueError,match='单文件摘要'):
+            undo_import(db,key,expected=preview)
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM file_imports').fetchone()[0]==2
+        assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==4
+
+
+def test_undo_after_pausing_file_summary_clears_note_and_rejects_late_enqueue(settings):
+    from serein.imports import undo_import
+    from serein.work_tasks import enqueue, pause
+    db=settings.database
+    key=stage(db,json.dumps(messages()),'first.json','auto',False)['id']
+    advance_import(settings,key)
+    client=TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
+    task=client.post('/v1/imports/'+key+'/summarize',json={}).json()['task']
+    pause(db,'pipeline')
+    undo_import(db,key,expected=undo_import(db,key))
+    with pytest.raises(ValueError,match='撤销'):
+        enqueue(db,'pipeline',task['arguments'])
+    with Store(db,read_only=True) as store:
+        assert not store.conn.execute('SELECT * FROM background_state WHERE name=?',('summary:'+key,)).fetchone()
+        assert not store.conn.execute('SELECT * FROM raw_events').fetchone()
+
+
+def test_disconnected_inspection_cancels_parser(settings,monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from serein.api.imports import routes,to_process
+    async def check():
+        started=asyncio.Event()
+        stopped=asyncio.Event()
+        async def parse(*args,cancellable):
+            assert cancellable
+            started.set()
+            try:await asyncio.Event().wait()
+            finally:stopped.set()
+        async def disconnected():return started.is_set()
+        monkeypatch.setattr(to_process,'run_sync',parse)
+        endpoint=next(r.endpoint for r in routes(settings,[]).routes if r.path=='/v1/imports/inspect')
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(endpoint(SimpleNamespace(content='{}',filename='big.json',mode='auto',tagging=False),
+                                           SimpleNamespace(is_disconnected=disconnected)),2)
+        assert error.value.status_code==499 and stopped.is_set()
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize('duplicate_tagging',[None,False,True])
+def test_undo_cancels_unstarted_tagging_unless_new_owner_opted_in(settings,monkeypatch,duplicate_tagging):
+    from serein.core.personal import Personal
+    from serein.imports import undo_import
+    from serein.import_tagging import tag_one
+    db=settings.database
+    data=operit()
+    data['memories']+=operit('second','other')['memories']
+    key=stage(db,json.dumps(data),'two.json','operit',True)['id']
+    advance_import(settings,key,batch_size=1)
+    save_settings(db,{'models':[{'id':'test','model':'test','base_url':'https://synthetic.invalid'}],
+                      'assignments':{'operit_tagging':'test'}})
+    calls=[]
+    async def complete(*args):
+        calls.append(True)
+        return {'choices':[{'message':{'content':'{"domain":null,"entities":[],"cues":["original"]}'}}]}
+    monkeypatch.setattr('serein.model_runtime.complete',complete)
+    asyncio.run(process(db))
+    assert not calls
+    with Store(db,read_only=True) as store:
+        job=dict(store.conn.execute('SELECT * FROM import_tag_jobs').fetchone())
+    doc_id=job['document_id']
+    if duplicate_tagging is None:
+        Personal(db).save('favorite',doc_id,{'favorite':True},document_id=doc_id)
+    else:
+        other=stage(db,json.dumps(operit()),'duplicate.json','operit',duplicate_tagging)['id']
+        assert advance_import(settings,other)['duplicate']==1
+    preview=undo_import(db,key)
+    assert preview['kept']==1 and preview['remaining']==1
+    undo_import(db,key,expected=preview)
+    asyncio.run(tag_one(db,job))  # A worker still has the original job snapshot.
+    assert not calls
+    asyncio.run(process(db))
+    assert len(calls)==int(bool(duplicate_tagging))
+    with Store(db,read_only=True) as store:
+        assert store.read(doc_id)['lifecycle']=='active'
+        current=store.conn.execute('SELECT upload_id,status FROM import_tag_jobs').fetchone()
+        if duplicate_tagging:assert tuple(current)==(other,'done')
+        else:assert not current
+
+
+def test_undo_discards_inflight_tagging_on_a_kept_scene(settings,monkeypatch):
+    from serein.core.personal import Personal
+    from serein.imports import undo_import
+    db=settings.database
+    key=stage(db,json.dumps(operit()),'protected.json','auto',True)['id']
+    advance_import(settings,key)
+    doc_id=undo_import(db,key)['scene_ids'][0]
+    Personal(db).save('favorite',doc_id,{'favorite':True},document_id=doc_id)
+    save_settings(db,{'models':[{'id':'test','model':'test','base_url':'https://synthetic.invalid'}],
+                      'assignments':{'operit_tagging':'test'}})
+    async def late_reply(*args):
+        undo_import(db,key,expected=undo_import(db,key))
+        return {'choices':[{'message':{'content':'{"domain":null,"entities":[],"cues":["late"]}'}}]}
+    monkeypatch.setattr('serein.model_runtime.complete',late_reply)
+    asyncio.run(process(db))
+    with Store(db,read_only=True) as store:
+        assert not store.conn.execute('SELECT * FROM import_tag_jobs').fetchone()
+        assert store.read(doc_id)['revision']==1 and store.read(doc_id)['metadata']['scene_cues']==[]
+
+
+def test_old_tagging_reply_does_not_finish_new_import(settings,monkeypatch):
+    from serein.imports import undo_import
+    content=json.dumps(operit())
+    key=stage(settings.database,content,'again.json','auto',True)['id']
+    advance_import(settings,key)
+    save_settings(settings.database,{'models':[{'id':'test','model':'test','base_url':'https://synthetic.invalid'}],
+                                     'assignments':{'operit_tagging':'test'}})
+    async def late_reply(*args):
+        undo_import(settings.database,key,expected=undo_import(settings.database,key))
+        stage(settings.database,content,'again.json','auto',True)
+        advance_import(settings,key)
+        return {'choices':[{'message':{'content':'{"domain":null,"entities":[],"cues":["old cue"]}'}}]}
+    monkeypatch.setattr('serein.model_runtime.complete',late_reply)
+    asyncio.run(process(settings.database))
+    with Store(settings.database) as store:
+        job=store.conn.execute('SELECT document_id,status,attempts FROM import_tag_jobs').fetchone()
+        assert (job['status'],job['attempts'])==('pending',0)
+        assert store.read(job['document_id'])['metadata']['scene_cues']==[]
+
+
+def router_texts(task):
+    block=task['request']['prompt'].split('<raw_messages_json>\n',1)[1]
+    rows,_=json.JSONDecoder().raw_decode(block)
+    return [row['text'] for row in rows]
+
+
+@pytest.mark.parametrize('wrapper',['messages','events'])
+def test_table_export_preserves_row_session_and_reused_message_ids(settings,wrapper):
+    rows=[{'id':i,'session_id':session,'role':role,'content':f'{session} {role}'}
+          for i,role in [(0,'user'),(1,'assistant')] for session in [0,'file']]
+    data={wrapper:rows}
+    task=stage(settings.database,json.dumps(data),'export.json','conversation',False)
+    result=advance_import(settings,task['id'])
+    assert (result['sessions'],result['inserted'],result['failed'])==(2,4,0)
+    second=stage(settings.database,json.dumps({wrapper:list(reversed(rows))}),'again.json','conversation',False)
+    assert advance_import(settings,second['id'])['duplicate']==4
+    with Store(settings.database,read_only=True) as store:
+        saved=store.conn.execute('SELECT session_id,role,text,metadata_json FROM raw_events ORDER BY id').fetchall()
+    assert [(r['session_id'],r['role'],r['text']) for r in saved]==[(str(r['session_id']),r['role'],r['content']) for r in rows]
+    assert [json.loads(r['metadata_json'])['original_message_id'] for r in saved]==['0','0','1','1']
+
+
+def test_jsonl_error_locates_the_file_line_including_blank_lines():
+    with pytest.raises(ValueError,match='JSONL 第 4 行、第 2 列'):
+        parse_file('\ufeff\n{"role":"user","content":"one"}\n\n{bad','export.jsonl',NAMES)
+
 def test_chatgpt_current_branch_and_claude_sessions():
     nodes={key:{'parent':parent,'message':{'id':key,'author':{'role':role},'content':{'parts':[body]},'create_time':1700000000}}
            for key,parent,role,body in [('u',None,'user','Question'),('old','u','assistant','Unselected'),('new','u','assistant','Selected')]}
@@ -45,6 +462,78 @@ def test_generic_jsonl_markdown_and_invalid_json():
         parse_file('{broken','chat.json',NAMES)
     with pytest.raises(ValueError,match='无法识别'):
         parse_file('{"secret":"not a transcript"}','chat.json',NAMES)
+
+
+def aru_export(*turns):
+    header='# 观测日志\n\n> 由 Aru 导出于: 2026-06-10T18:00:00Z\n\n'
+    return header+''.join(f'\n---\n\n## {speaker} · {sent}\n\n{body}\n' for speaker,sent,body in turns)
+
+
+def test_aru_markdown_preserves_dated_roles_and_nested_markdown():
+    body='  初始缩进  \n\n---\n\n## 里程碑 · 进度\n用户：这仍是正文\n```md\n---\n\n## 你 · 2026-05-01T11:00:00Z\n```'
+    content=aru_export(('你','2026-06-01T12:30:00Z',body),('白鹭 · 测试','2026-06-01T20:30:02.012+08:00','🌧️ 保留尾空格  '))
+    data=parse_file('\ufeff'+content.replace('\n','\r\n'),'conversation.md',NAMES)
+    assert data['format']=='aru'
+    a,b=data['entries']
+    assert [(e['role'],e['text']) for e in (a,b)]==[('user',body),('assistant','🌧️ 保留尾空格  ')]
+    assert a['created_at']=='2026-06-01T12:30:00+00:00'
+    assert b['created_at']=='2026-06-01T20:30:02.012000+08:00'
+    assert b['metadata']['conversation_title']=='观测日志'
+    assert b['metadata']['original_message']['speaker']=='白鹭 · 测试'
+    assert b['metadata']['original_timestamp']=='2026-06-01T20:30:02.012+08:00'
+    assert a['session_id']==b['session_id'] and a['source']=='import-aru'
+
+
+def test_aru_marker_required_and_damaged_exports_do_not_become_one_user_message():
+    content=aru_export(('你','2026-05-01T11:00:00Z','问题'),('白鹭','2026-02-30T12:00:00Z','回答'))
+    with pytest.raises(ValueError,match='Aru 第 2 条'):
+        parse_file(content,'conversation.md',NAMES)
+    with pytest.raises(ValueError,match='Aru'):
+        parse_file(aru_export()+'正文','conversation.md',NAMES)
+    with pytest.raises(ValueError,match='多份 Aru'):
+        parse_file(aru_export()+content,'conversation.md',NAMES)
+    plain=parse_file(content.replace('由 Aru 导出于','其他记录'),'conversation.md',NAMES)
+    assert plain['format']=='text' and plain['entries'][0]['text'].startswith('# 观测日志')
+
+
+def test_aru_preview_archive_and_reexport_without_duplicate_originals(settings):
+    sent='2026-06-01T10:30:00Z'
+    content=aru_export(('你',sent,'问题一'),('你',sent,'补充'),('系统',sent,'过滤'),('白鹭',sent,'回答'),('你',sent,''))
+    preview=stage(settings.database,content,'conversation.md','auto',True)
+    assert (preview['format'],preview['sessions'],preview['total'])==('aru',1,3)
+    assert [e['role'] for e in preview['preview']]==['user','user','assistant']
+    assert not preview['tagging'] and any('2 条系统' in warning for warning in preview['warnings'])
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==0
+    assert advance_import(settings,preview['id'])['inserted']==3
+    other=stage(settings.database,content.replace('18:00:00','19:00:00'),'again.md','conversation',False)
+    assert advance_import(settings,other['id'])['duplicate']==3
+    with Store(settings.database,read_only=True) as store:
+        rows=store.conn.execute("SELECT text FROM raw_events WHERE source='import-aru' ORDER BY id").fetchall()
+        assert [row['text'] for row in rows]==['问题一','补充','回答']
+    assert asyncio.run(advance(settings.database,include_recent=True))['status']=='current'
+
+
+@pytest.mark.parametrize('data', [
+    {'mapping':{'root':None},'current_node':'root'},
+    {'mapping':{'root':{'message':'invalid'}},'current_node':'root'},
+    {'messages':[{'role':'user','content':'hello','timestamp':10**50}]},
+])
+def test_preview_reports_invalid_export_without_staging(settings, data):
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+    result=client.post('/v1/imports/preview',json={'filename':'chat.json','content':json.dumps(data)})
+    assert result.status_code == 400
+    assert client.get('/v1/imports').json()['items'] == []
+
+
+def test_markdown_preserves_bold_body_and_nested_fence_examples():
+    transcript = "\n".join(["**Nori:** **keep this**", "Atlas: **also bold**", "````md",
+                            "```", "user: an example", "```", "~~~", "````", "**Nori**: done"])
+    entries = parse_file(transcript, 'chat.md', NAMES)['entries']
+    assert [(r['role'],r['text']) for r in entries] == [
+        ('user','**keep this**'),
+        ('assistant','**also bold**\n````md\n```\nuser: an example\n```\n~~~\n````'),
+        ('user','done')]
 
 
 def sillytavern(count=6,integrity='synthetic-chat'):
@@ -123,7 +612,7 @@ def test_sillytavern_preview_batch_resume_and_explicit_summary(settings):
     release_imported_originals(settings.database,preview['id'])
     task=asyncio.run(advance(settings.database,include_recent=True))
     assert task['role']=='track_router'
-    assert [row['content'] for row in task['request']['messages']]==[row['mes'] for row in rows]
+    assert router_texts(task)==[row['mes'] for row in rows]
 
 
 def test_sillytavern_legacy_header_missing_dates_and_timestamp_collisions():
@@ -244,6 +733,8 @@ def test_operit_tagging_waits_for_model_and_never_rewrites_body(settings,monkeyp
         from serein.recall.scene import cue_matches
         from serein.recall.query import Query
         assert cue_matches(doc,Query('Original body'))
+    from serein.imports import undo_import
+    assert undo_import(settings.database,preview['id'])['archived_scenes']==1
 
 
 def test_custom_tagging_domains_persist_and_drive_boundaries(settings):
@@ -449,7 +940,7 @@ def test_import_history_uses_compact_boundary_without_consuming_live_chat(settin
          'created_at':'2026-09-26T12:01:00Z'}],source='live')
     task=asyncio.run(advance(settings.database,include_recent=True))
     assert task['role']=='track_router'
-    assert {item['content'] for item in task['request']['messages']}=={'new question','new answer'}
+    assert set(router_texts(task))=={'new question','new answer'}
 
 def test_completed_import_can_be_released_into_event_pipeline(settings):
     client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
@@ -465,9 +956,24 @@ def test_completed_import_can_be_released_into_event_pipeline(settings):
     assert next(row for row in after if row['id']==preview['id'])['event_boundary_active'] is False
     task=asyncio.run(advance(settings.database,include_recent=True))
     assert task['role']=='track_router'
-    assert {row['content'] for row in task['request']['messages']}=={'  original 0\n','  original 1\n'}
+    assert set(router_texts(task))=={'  original 0\n','  original 1\n'}
     again=client.post('/v1/imports/'+preview['id']+'/include-in-events',json={})
     assert again.status_code==200 and again.json()['released'] is False
+
+
+def test_legacy_file_markers_migrate_without_reopening_released_uploads(settings):
+    from serein.imports import initialize_imports
+    initialize_imports(settings.database)
+    with Store(settings.database) as store:
+        store.conn.execute("INSERT INTO pipeline_import_boundaries(upload_id,released) VALUES ('released',1)")
+        store.conn.executemany('INSERT INTO raw_processing VALUES (?,?,?)',[
+            (1,'file-import:held','archived_only'),(2,'file-import:released','archived_only'),
+            (3,'legacy-originals:backup','archived_only'),(4,'file-import:done','settled')])
+    initialize_imports(settings.database)
+    initialize_imports(settings.database)
+    with Store(settings.database,read_only=True) as store:
+        assert dict(store.conn.execute('SELECT upload_id,released FROM pipeline_import_boundaries'))=={'held':0,'released':1}
+        assert [row[0] for row in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')]==[3,4]
 
 
 def test_legacy_import_without_archived_marker_stays_released(settings):
@@ -481,6 +987,37 @@ def test_legacy_import_without_archived_marker_stays_released(settings):
         archive_imported_originals(store.conn)
         assert store.conn.execute('SELECT count(*) FROM pipeline_import_boundaries WHERE upload_id=?',(preview['id'],)).fetchone()[0]==0
 
+
+
+def test_released_import_reports_only_its_own_auto_boundary(settings):
+    from serein.work_tasks import work
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+
+    def upload(name, count):
+        data=client.post('/v1/imports/preview',json={'filename':name,'content':json.dumps(messages(count))}).json()
+        task=client.post(f"/v1/imports/{data['id']}/continue").json()
+        asyncio.run(work(settings,'import:'+data['id'],task['arguments']))
+        return data['id']
+
+    def summarize(identifier):
+        receipt=client.post(f'/v1/imports/{identifier}/summarize').json()
+        assert receipt['released']
+        return asyncio.run(work(settings,'pipeline',receipt['task']['arguments']))
+
+    client.patch('/v1/settings',json={'pipeline':{'auto_enabled':False}}).raise_for_status()
+    old=upload('old.json',2)
+    client.patch('/v1/settings',json={'pipeline':{'auto_enabled':True}}).raise_for_status()
+    assert client.get('/v1/imports').json()['items'][0]['event_boundary_active']
+    protected=summarize(old)
+    assert protected['status']=='current' and '启用边界' in protected['note']
+
+    new=upload('extended.json',4)  # first two are duplicates of the protected originals
+    task=summarize(new)
+    items={item['id']:item for item in client.get('/v1/imports').json()['items']}
+    assert not items[old]['event_boundary_active']
+    assert items[old]['auto_boundary_originals']==2
+    assert items[new]['auto_boundary_originals']==0
+    assert set(router_texts(task))=={'  original 2\n','  original 3\n'}
 
 
 def test_import_summary_choice_runs_without_automatic_switch(settings):
@@ -502,7 +1039,7 @@ def test_import_summary_choice_runs_without_automatic_switch(settings):
     assert again['task']['run_id']==task['run_id']
     result=asyncio.run(work(settings,'pipeline',task['arguments']))
     assert result['role']=='track_router'
-    assert {row['content'] for row in result['request']['messages']}=={'  original 0\n','  original 1\n'}
+    assert set(router_texts(result))=={'  original 0\n','  original 1\n'}
     from serein.imports import release_imported_originals
     with pytest.raises(ValueError,match='不能再跳过'):
         release_imported_originals(settings.database,preview['id'],skip=True)
@@ -574,7 +1111,7 @@ def test_skip_only_affects_selected_import_and_not_live_originals(settings):
         {'source_event_id':'new-live-answer','session_id':'live','role':'assistant',
          'text':'Synthetic live answer','created_at':'2026-09-26T12:01:00Z'}],source='live')
     task=asyncio.run(advance(settings.database,include_recent=True))
-    assert [row['content'] for row in task['request']['messages']]==['Synthetic live message','Synthetic live answer']
+    assert router_texts(task)==['Synthetic live message','Synthetic live answer']
     with Store(settings.database,read_only=True) as store:
         assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==6
         assert store.conn.execute('SELECT count(*) FROM pipeline_import_boundaries WHERE released=0').fetchone()[0]==2
@@ -602,3 +1139,238 @@ def test_duplicate_only_import_summary_does_not_queue_unrelated_work(settings):
     response=client.post('/v1/imports/'+second['id']+'/summarize',json={})
     assert response.status_code==200 and response.json()['originals']==0
     assert status(settings.database,'pipeline')['status']=='idle'
+
+
+@pytest.fixture
+def summaries(settings):
+    from serein.work_tasks import execute, status, work
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+
+    def upload(name,session=None,count=2):
+        data=messages(count)
+        data['id']=session or name
+        for entry in data['messages']:
+            entry['id']=name+entry['id']
+            entry['content']=name+' '+entry['role']
+        item=client.post('/v1/imports/preview',json={'filename':name+'.json','content':json.dumps(data)}).json()
+        task=client.post('/v1/imports/'+item['id']+'/continue').json()
+        asyncio.run(work(settings,'import:'+item['id'],task['arguments']))
+        return item['id']
+
+    def click(identifier):
+        return client.post('/v1/imports/'+identifier+'/summarize').json()['task']
+
+    def run():
+        task=status(settings.database,'pipeline')
+        assert task['status']=='queued'
+        return asyncio.run(execute(settings.database,'pipeline',lambda:work(settings,'pipeline',task['arguments']),
+                                   queued_id=task['run_id']))
+    return client,upload,click,run
+
+
+def test_file_button_leaves_other_repair_for_continue(settings,summaries):
+    from serein.imports import release_imported_originals
+    client,upload,click,run=summaries
+    release_imported_originals(settings.database,upload('foreign'))
+    asyncio.run(advance(settings.database,include_recent=True))
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_batches SET status='needs_repair'")
+    click(upload('chosen'))
+    assert router_texts(run())==['chosen user','chosen assistant']
+    client.post('/v1/pipeline/next',json={}).raise_for_status()
+    assert router_texts(run())==['foreign user','foreign assistant']
+
+
+def test_file_button_preserves_order_and_mixed_frozen_batch(settings,summaries):
+    from serein.imports import release_imported_originals
+    client,upload,click,run=summaries
+    release_imported_originals(settings.database,upload('earlier','shared'))
+    later=upload('later','shared')
+    click(later)
+    assert '其他来源' in run()['note']
+    task=asyncio.run(advance(settings.database,include_recent=True))
+    assert len(router_texts(task))==4
+    click(later)
+    assert '冻结批次' in run()['note']
+    assert asyncio.run(advance(settings.database,include_recent=True))['job_id']==task['job_id']
+    click(upload('partial',count=1))
+    assert '没有稳定' in run()['note']
+
+
+def test_file_button_queues_distinct_files_once_while_busy(settings,summaries):
+    from serein.work_tasks import execute, status
+    client,upload,click,run=summaries
+    a,b=upload('first'),upload('second')
+    async def finishing():
+        for item in (a,b,a,b):click(item)
+        return {'status':'current'}
+    asyncio.run(execute(settings.database,'pipeline',finishing))
+    assert [run()['upload_id'],run()['upload_id']]==[a,b]
+    assert status(settings.database,'pipeline')['status']!='queued'
+    assert all('Agent' in item['summary_note'] for item in client.get('/v1/imports').json()['items'])
+
+
+@pytest.mark.parametrize('when',['queued','running'])
+def test_continue_behind_file_summaries_runs_once_after_both_files(settings,summaries,monkeypatch,when):
+    from serein import work_tasks
+    from serein.extensions import pipeline as p
+    from test_public_features import ingest, output_for
+    client,upload,click,run=summaries
+    save_settings(settings.database,{'pipeline':{'auto_enabled':False}})
+    ingest(settings)
+    first,second,archived=upload('first'),upload('second'),upload('archived')
+    click(first);click(second)
+
+    def request_continue():
+        for _ in range(2):
+            client.post('/v1/pipeline/next',json={'include_recent':True}).raise_for_status()
+
+    routers=[]
+    async def runner(role,request):
+        if role=='track_router':
+            routers.append([m['content'] for m in request['messages']])
+            if when=='running' and len(routers)==1:request_continue()
+        return output_for(role,request)
+    original=p._advance_frozen
+    async def fake(*args,**kwargs):
+        return await original(*args,**{**kwargs,'runner':runner})
+    monkeypatch.setattr(p,'_advance_frozen',fake)
+    if when=='queued':request_continue()
+    assert run()['events']==1
+    assert run()['events']==1
+    assert routers==[['first user','first assistant'],['second user','second assistant']]
+    assert run()['events']==1
+    assert len(routers)==3
+    assert work_tasks.status(settings.database,'pipeline')['status']=='completed'
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==6
+        assert store.conn.execute('SELECT released FROM pipeline_import_boundaries WHERE upload_id=?',(archived,)).fetchone()[0]==0
+
+
+def test_file_button_keeps_previous_event_and_history_out_of_model(settings,summaries,monkeypatch):
+    from serein.extensions import pipeline as p
+    from serein.imports import release_imported_originals
+    from test_public_features import output_for, synthetic_runner
+    client,upload,click,run=summaries
+    release_imported_originals(settings.database,upload('private-old','shared'))
+    assert asyncio.run(advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
+    chosen=upload('chosen','shared')
+    seen=[]
+    async def runner(role,request):
+        seen.append((role,request))
+        if role=='event_curator' and not request.get('context_read'):
+            c=request['component']
+            return {'context_request':{'track_id':c['track_ids'][0],'before_message_id':c['messages'][0]['id'],
+                                       'reason':'missing_subject'}}
+        return output_for(role,request)
+    original=p._advance_frozen
+    async def fake(*args,**kwargs):
+        return await original(*args,**{**kwargs,'runner':runner})
+    monkeypatch.setattr(p,'_advance_frozen',fake)
+    click(chosen)
+    result=run()
+    assert result['events']==1
+    assert 'private-old' not in json.dumps(seen)
+    assert any(r.get('context_read') and not r['component']['context_receipt']['read_source_ids']
+               for role,r in seen if role=='event_curator')
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0]==2
+
+
+def test_file_agent_submission_can_continue_without_switching_files(settings,summaries):
+    from test_public_features import output_for
+    from serein.imports import release_imported_originals
+    client,upload,click,run=summaries
+    save_settings(settings.database,{'features':{'pipeline_agent':True}})
+    release_imported_originals(settings.database,upload('other'))
+    chosen=upload('chosen')
+    click(chosen)
+    for role in ('track_router','event_curator','event_writer'):
+        run()
+        task=client.get('/v1/pipeline/status').json()['result']
+        assert task['role']==role and task['upload_id']==chosen
+        client.post('/v1/extensions/pipeline_submit',json={'job_id':task['job_id'],
+                    'output':output_for(role,task['request'])}).raise_for_status()
+        click(task['upload_id'])
+    assert run()['events']==1
+    assert router_texts(asyncio.run(advance(settings.database,include_recent=True)))==['other user','other assistant']
+
+
+@pytest.mark.parametrize('stop',['shutdown','expired','pause'])
+def test_restart_only_picks_up_the_unclaimed_file(settings,summaries,monkeypatch,stop):
+    from types import SimpleNamespace
+    from serein import work_tasks as tasks
+    from serein.extensions import pipeline as p
+    from test_public_features import output_for
+    client,upload,click,run=summaries
+    db=settings.database
+    save_settings(db,{'pipeline':{'auto_enabled':False}})
+    a,b=upload('first'),upload('second')
+    task=click(a)
+    click(b);click(b)
+    now=1000
+    monkeypatch.setattr(tasks,'time',SimpleNamespace(time=lambda:now))
+    started=asyncio.Event()
+    routers=[]
+
+    async def runner(role,request):
+        if role=='track_router':
+            routers.append(request['messages'][0]['content'])
+            if len(routers)==1:
+                started.set()
+                await asyncio.Future()
+        return output_for(role,request)
+    original=p._advance_frozen
+    async def fake(*args,**kwargs):
+        return await original(*args,**{**kwargs,'runner':runner})
+    monkeypatch.setattr(p,'_advance_frozen',fake)
+
+    def poll():
+        return [item for item in tasks.poll_work(db) if item['id']=='pipeline']
+
+    async def interrupt():
+        nonlocal now
+        worker=asyncio.create_task(tasks.execute(db,'pipeline',
+            lambda:tasks.work(settings,'pipeline',task['arguments']),queued_id=task['run_id']))
+        try:
+            await asyncio.wait_for(started.wait(),10)
+            assert not poll()  # A live lease still owns the queue.
+            client.post('/v1/pipeline/next',json={'include_recent':True}).raise_for_status()
+            if stop=='pause':tasks.pause(db,'pipeline')
+            if stop=='expired':
+                now+=tasks.LEASE_SECONDS+1
+                return poll()  # A new worker arrives before the old task unwinds.
+        finally:
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):await worker
+        return poll()
+
+    waiting=asyncio.run(interrupt())
+    if stop=='pause':
+        assert not waiting and not poll()
+        return
+    next_task,=waiting
+    assert next_task['arguments']['upload_id']==b
+    assert poll()[0]['run_id']==next_task['run_id']
+    assert run()['events']==1
+    assert routers==['first user','second user']
+    assert not poll()  # Never replay the interrupted request or its global follow-up.
+    with Store(db,read_only=True) as store:
+        rows=store.conn.execute("""SELECT json_extract(r.metadata_json,'$.import_upload_id')
+            FROM raw_events r JOIN raw_processing x ON x.raw_id=r.id""")
+        assert [row[0] for row in rows]==[b,b]
+
+
+def test_failing_file_does_not_restart_itself_or_drop_next_request(settings,summaries):
+    from serein.work_tasks import execute, status
+    client,upload,click,run=summaries
+    a,b=upload('first'),upload('second')
+    task=click(a)
+    async def failing():
+        click(b)
+        click(a)
+        raise ValueError('synthetic failure')
+    with pytest.raises(ValueError,match='synthetic failure'):
+        asyncio.run(execute(settings.database,'pipeline',failing,queued_id=task['run_id']))
+    assert run()['upload_id']==b
+    assert status(settings.database,'pipeline')['status']!='queued'

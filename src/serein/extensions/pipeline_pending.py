@@ -1,7 +1,6 @@
 """Unfinished work stays out of memory and reserves its originals until settled."""
 from copy import deepcopy
 import json
-import re
 from uuid import uuid4
 
 from ..core.store import Store, Conflict, encode, now
@@ -25,7 +24,10 @@ def retain_legacy_batches(conn):
     from . import pipeline as p
     revision=p.runtime_revision()
     for row in conn.execute("""SELECT * FROM pipeline_batches
-        WHERE status IN ('pending','routing_only','retry_wait','needs_repair')
+        WHERE (status IN ('pending','routing_only','retry_wait','needs_repair')
+               OR (status IN ('paused_failure','waiting_materials') AND
+                   (json_extract(input_json,'$.isolation_parent') IS NOT NULL
+                    OR json_extract(input_json,'$.isolated_groups') IS NOT NULL)))
           AND (status<>'needs_repair' OR COALESCE(json_extract(result_json,'$.repair_kind'),'')<>'runtime_contract')
           AND (json_extract(input_json,'$.contract') IS NULL OR json_extract(input_json,'$.contract')<>?
                OR json_extract(input_json,'$.runtime_revision') IS NULL OR json_extract(input_json,'$.runtime_revision')<>?)""",
@@ -33,9 +35,9 @@ def retain_legacy_batches(conn):
         detail={'status':'needs_repair','batch_id':row['id'],'scope':row['scope'],'repair_kind':'runtime_contract',
                 'reason':'版本已更新，旧任务原话与输出已保留；可按当前设置重新整理或预览拆批。',
                 'note':'其他聊天可继续，旧任务不会自动重发。'}
-        if row['status']=='needs_repair':detail['previous_result']=json.loads(row['result_json'] or '{}')
+        if row['status']=='needs_repair' or row['result_json']:detail['previous_result']=json.loads(row['result_json'] or '{}')
         conn.execute("UPDATE pipeline_batches SET status='needs_repair',result_json=? WHERE id=?",(encode(detail),row['id']))
-    for row in conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status IN ('needs_repair','paused_failure','waiting_materials') AND NOT EXISTS (SELECT 1 FROM pipeline_pending_materials pm WHERE pm.batch_id=b.id)").fetchall():
+    for row in conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status IN ('needs_repair','paused_failure','waiting_materials') AND json_extract(b.input_json,'$.isolated_groups') IS NULL AND NOT EXISTS (SELECT 1 FROM pipeline_pending_materials pm WHERE pm.batch_id=b.id)").fetchall():
         data=json.loads(row['input_json'])
         ids=[m['id'] for m in data.get('messages',data.get('routing_messages',[]))
              if not conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone()]
@@ -69,7 +71,7 @@ def retain(conn, batch, data, source_ids, reason, *, publish_routes=True):
         (batch['id'],batch['scope'],kind,encode(ids),str(reason)[:1000],now()))
 
 
-def park(database,batch,error):
+def park(database,batch,error,*,group_local_failure=False,omission_pause=None):
     from . import pipeline as p
     with Store(database) as store,store.transaction(immediate=True):
         row=store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()
@@ -77,9 +79,10 @@ def park(database,batch,error):
         ids=[m['id'] for m in data.get('messages',data.get('routing_messages',[]))
              if not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone()]
         retain(store.conn,dict(row),data,ids,error)
-        previous=json.loads(row['result_json'] or '{}')
+        previous=omission_pause or json.loads(row['result_json'] or '{}')
         result={key:previous[key] for key in ('job_id','failures') if key in previous}
         result.update({'status':'retained','batch_id':batch['id'],'reason':str(error)[:1000],
+                'group_local_failure':group_local_failure,
                 'pending':len(ids),'note':'材料及最后错误输出已保留在待处理区，不再自动重复请求。'}
         )
         store.conn.execute("UPDATE pipeline_batches SET status='waiting_materials',result_json=? WHERE id=?",(encode(result),batch['id']))
@@ -100,18 +103,91 @@ def source_locator(messages):
                                'chars':len(longest.get('content','')),'preview':longest.get('content','')[:160]}}
 
 
+def writer_stage(conn,batch_id):
+    row=conn.execute("""SELECT output_json IS NOT NULL FROM pipeline_jobs
+        WHERE batch_id=? AND role GLOB 'event_writer:*' ORDER BY 1 DESC LIMIT 1""",(batch_id,)).fetchone()
+    if row is None:return 'not_started'
+    return 'returned' if row[0] else 'requested'
+
+
+def saved_settlement(conn,row,saved):
+    if saved:return json.loads(saved)
+    if row['reason']=='材料暂缓或 Writer 证据不足；保留切分方案等待补写' or row['reason'].startswith('本轮尚有 '):
+        return {'writer_stage':writer_stage(conn,row['batch_id']),'reasons':[]}
+
+
+def settlement_reasons(plans,remaining):
+    """Explain only originals still pending after all Track decisions are combined."""
+    grouped={}
+    def add(ids,reason):
+        affected=remaining.intersection(ids)
+        if affected:
+            grouped.setdefault(reason,set()).update(affected)
+
+    for component,plan,written in plans:
+        units={m['unit_root_message_id']:m.get('source_message_ids',[m['unit_root_message_id']])
+               for m in component.get('memberships',[])}
+        for row in (plan.get('decision_review') or {}).get('dispositions',[]):
+            if row['disposition']=='defer':
+                related='、'.join('#'+str(sid) for sid in row['parked_source_message_ids'])
+                add((sid for root in row['unit_roots'] for sid in units.get(root,[])),
+                    f'切分模型建议结合待整理原话 {related} 再判断。'+row['reason'])
+        for row in plan.get('admission_receipts',[]):
+            if row['disposition']=='defer_shared_bridge':
+                add(row['source_ids'],'这段与另一条暂缓的提案共用原话，等那段可以整理后一起处理。')
+            elif row['disposition']=='defer':
+                reason=('这段里还有一句话在等回复。' if row['waiting_reply'] else
+                        f"目前有 {row['rounds']} 轮完整交流，设置要求至少 {row['minimum']} 轮。")
+                add(row['source_ids'],'已开启普通交流轮次门槛。'+reason)
+        for row in plan['hard_skips']:
+            reason={'no_new_sources':'这些原话已经属于旧 Event，没有新增材料可追加。',
+                    'capacity_boundary_unresolved':'旧 Event 剩余篇幅不足，本次没有确定新 Event 的边界。'}.get(
+                        row.get('reason'),'接续提案涉及受保护的旧 Event，需要核对原话与已有 Event。')
+            if row.get('blocked_by_event_refs'):
+                reason='这段与另一条暂缓的接续提案共用原话，需要一起核对。'
+            add(row['defer_source_message_ids'],reason)
+        for row in plan.get('curator_omission_deferrals',[]):
+            reason=('这组材料与漏项共用原话、旧 Event 或待办，需要一起核对。'
+                    if row.get('reason')=='curator_omission_dependency' else '切分模型遗漏了原话的去向，相关材料留待复核。')
+            add(row['deferred_source_message_ids'],(row.get('pause') or {}).get('reason',reason))
+        if plan.get('host_deferrals'):
+            add(plan['defer_source_message_ids'],'同一 Track 的候选 Event 超出上限，需先整理候选 Event。')
+        for event,output in written:
+            if not output['evidence_sufficient']:
+                reason=('这些原话已经属于旧 Event，没有新增材料可追加。' if output.get('no_new_sources')
+                        else 'Writer 已审阅，认为现有原话不足以支持正文。可核对原话后再补写。')
+                add(event['source_message_ids'],reason)
+    unexplained=remaining.difference(*grouped.values())
+    add(unexplained,'本次保留了原话，阶段记录没有给出更具体的暂缓理由。')
+    return [{'source_ids':sorted(ids),'reason':reason} for reason,ids in grouped.items()]
+
+
+def resume_requires_replan(conn,row,data,ids):
+    # A completed cut that parked every original before Writer would be replayed verbatim.
+    if row['batch_status']!='done' or row['kind']!='writing' or row['status']!='open':
+        return False
+    if not ids or ids!={m['id'] for m in data.get('messages',[])}:
+        return False
+    return conn.execute("SELECT 1 FROM pipeline_jobs WHERE batch_id=? AND role GLOB 'event_writer:*' LIMIT 1",
+                        (row['batch_id'],)).fetchone() is None
+
+
 def entries(conn, *, limit=100):
-    rows=conn.execute('''SELECT pm.*,b.input_json,b.status AS batch_status FROM pipeline_pending_materials pm
+    rows=conn.execute('''SELECT pm.*,b.input_json,b.status AS batch_status,
+        json_extract(b.result_json,'$.settlement') AS settlement FROM pipeline_pending_materials pm
         JOIN pipeline_batches b ON b.id=pm.batch_id ORDER BY CASE WHEN pm.status IN ('open','running') THEN 0 ELSE 1 END,pm.id DESC LIMIT ?''',(limit,)).fetchall()
     result=[]
     for row in rows:
         data=json.loads(row['input_json']);ids=json.loads(row['source_ids_json'])
         cards=data.get('routing_result',{}).get('tracks',data.get('tracks',[]))
-        source=[m for m in data.get('routing_messages',[]) if m['id'] in ids]
+        pending_ids=set(ids)
+        source=[m for m in data.get('routing_messages',[]) if m['id'] in pending_ids]
         attempt=last_attempt(conn,row['batch_id'],data,compact=True)
         result.append({key:row[key] for key in ('id','batch_id','scope','status','kind','reason','updated_at')} |
             {'source_ids':ids,'originals':len(ids),'original_chars':sum(len(m['content']) for m in source),
              'locator':source_locator(source),'batch_status':row['batch_status'],
+             'settlement':saved_settlement(conn,row,row['settlement']),
+             'resume_requires_replan':resume_requires_replan(conn,row,data,pending_ids),
              'can_skip':row['batch_status'] in ('pending','paused_failure','retry_wait','routing_only','needs_repair','waiting_materials','done') and row['status'] in ('open','running'),
              'summary':'；'.join(str(c.get('subject',''))+': '+str(c.get('throughline','')) for c in cards)[:240],
              'last_attempt':dict(attempt) if attempt else None,
@@ -143,7 +219,7 @@ def detail(database,pending_id):
     with Store(database,read_only=True) as store:
         row=store.conn.execute('SELECT * FROM pipeline_pending_materials WHERE id=?',(pending_id,)).fetchone()
         if row is None:raise ValueError('找不到待处理材料')
-        batch=store.conn.execute('SELECT input_json,status FROM pipeline_batches WHERE id=?',(row['batch_id'],)).fetchone()
+        batch=store.conn.execute("SELECT input_json,status,json_extract(result_json,'$.settlement') AS settlement FROM pipeline_batches WHERE id=?",(row['batch_id'],)).fetchone()
         data=json.loads(batch['input_json']);ids=set(json.loads(row['source_ids_json']))
         messages=[m for m in data.get('routing_messages',[]) if m['id'] in ids]
         jobs=[{'role':j['role'],'output':json.loads(j['output_json']) if j['output_json'] else None}
@@ -152,6 +228,7 @@ def detail(database,pending_id):
         error=last_attempt(store.conn,row['batch_id'],data,errors_only=True)
         return {'id':row['id'],'batch_id':row['batch_id'],'status':row['status'],'batch_status':batch['status'],
                 'kind':row['kind'],'reason':row['reason'],'locator':source_locator(messages),
+                'settlement':saved_settlement(store.conn,row,batch['settlement']),
                 'originals':len(messages),'original_chars':sum(len(m['content']) for m in messages),'messages':messages,
                 'jobs':jobs,'last_attempt':dict(attempt) if attempt else None,
                 'last_error':dict(error) if error else None}
@@ -260,18 +337,33 @@ def resume(database,pending_id,*,replan=False):
         row=store.conn.execute("SELECT pm.*,b.input_json,b.status AS batch_status,b.rowid AS queue_order,b.result_json AS previous_result FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id WHERE pm.id=? AND pm.status='open'",(pending_id,)).fetchone()
         if row is None:raise Conflict('待办已被领取或完成，请刷新')
         data=json.loads(row['input_json']);ids=set(json.loads(row['source_ids_json']))
+        if data.get('isolation_parent') and replan and row['batch_status']!='done':
+            from .pipeline_groups import detach_for_recovery
+            detach_for_recovery(store,row['batch_id'])
+            data=json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(row['batch_id'],)).fetchone()[0])
+        if not replan and resume_requires_replan(store.conn,row,data,ids):
+            raise Conflict('这批切分已完成，原话全部暂缓，没有待补写的 Event。可以等待后续材料，或选择“重新切分，保留归线”。')
         if data.get('runtime_revision')!=p.runtime_revision() and not replan:raise Conflict('版本已变化，请选择重新切分，不复用旧执行计划')
         from .pipeline_recovery import _message_key
-        for m in data.get('routing_messages',[]):
-            if m['id'] not in ids:continue
-            raw=store.conn.execute('SELECT * FROM raw_events WHERE id=?',(m['id'],)).fetchone()
-            if raw is None or _message_key(p.message(raw))!=_message_key(m):raise Conflict('待处理原话已变化')
-            if store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone():raise Conflict('待处理原话已结算，不能重复写作')
+        frozen={m['id']:_message_key(m) for m in data.get('routing_messages',[]) if m['id'] in ids}
+        originals=store.conn.execute('''SELECT r.*, rp.raw_id AS settled_id FROM raw_events r
+            LEFT JOIN raw_processing rp ON rp.raw_id=r.id WHERE r.id IN (SELECT value FROM json_each(?))''',
+            (row['source_ids_json'],))
+        checked=set()
+        for raw in originals:
+            if frozen.get(raw['id'])!=_message_key(p.message(raw)):raise Conflict('待处理原话已变化')
+            if raw['settled_id'] is not None:raise Conflict('待处理原话已结算，不能重复写作')
+            checked.add(raw['id'])
+        if checked!=ids:raise Conflict('待处理原话已变化')
         batch_id=row['batch_id']
         data['resume_pending_id']=pending_id
+        # Preserve the claim across a batch change, without carrying over a
+        # discarded plan. A newly selected target has no priority on replan.
+        data['resume_target_ids']=sorted(_reserved_targets(store.conn,batch_id))
         if row['batch_status']=='done' or replan:
             new_id='pipeline:'+uuid4().hex
             fresh=deepcopy(data);fresh.pop('task_snapshot_compacted',None)
+            fresh.pop('isolation_parent',None);fresh.pop('isolation_group_id',None)
             fresh.setdefault('queue_order',row['queue_order'])
             fresh['pending_previous_batch_id']=batch_id
             fresh['messages']=[m for m in data.get('messages',data['routing_messages']) if m['id'] in ids]
@@ -281,18 +373,24 @@ def resume(database,pending_id,*,replan=False):
             fresh.pop('components',None)
             if fresh.get('routing_result'):fresh['components']=p.components(database,fresh,fresh['routing_result'])
             store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES (?,?,?,'pending')",(new_id,row['scope'],encode(fresh)))
-            # Copy only entire unchanged components. Partial components need
-            # Curator again, but always reuse the accepted Router snapshot.
-            for new_index,component in enumerate(fresh.get('components',[])):
-                for old_index,old in enumerate(data.get('components',[])):
-                    if replan or p._component_signature([component])!=p._component_signature([old]):continue
+            # Partial components need Curator again, but reuse the accepted Router snapshot.
+            if not replan:
+                old_components={p._component_signature([old]):(idx,old) for idx,old in enumerate(data.get('components',[]))}
+                for new_index,component in enumerate(fresh.get('components',[])):
+                    match=old_components.get(p._component_signature([component]))
+                    if match is None:continue
+                    old_index,old=match
                     fresh['components'][new_index]=deepcopy(old)
-                    for job in store.conn.execute('SELECT * FROM pipeline_jobs WHERE batch_id=? ORDER BY rowid',(batch_id,)).fetchall():
-                        if not re.match(rf'^(?:event_curator:{old_index}(?::context)?$|event_writer:{old_index}:)',job['role']):continue
+                    jobs=store.conn.execute('''SELECT role,request_json,output_json FROM pipeline_jobs
+                        WHERE batch_id=? AND (role IN (?,?) OR role GLOB ?) ORDER BY rowid''',
+                        (batch_id,f'event_curator:{old_index}',f'event_curator:{old_index}:context',f'event_writer:{old_index}:*'))
+                    for job in jobs:
                         req=json.loads(job['request_json']);req['batch_id']=new_id
                         role=job['role'].replace(':'+str(old_index),':'+str(new_index),1)
                         output=job['output_json']
-                        if output and (json.loads(output).get('evidence_sufficient') is False or '_host_curator_omission' in json.loads(output)):output=None
+                        if output:
+                            receipt=json.loads(output)
+                            if receipt.get('evidence_sufficient') is False or '_host_curator_omission' in receipt:output=None
                         store.conn.execute('INSERT INTO pipeline_jobs VALUES (?,?,?,?,?)',(new_id+':'+role,new_id,role,encode(req),output))
             store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(encode(fresh),new_id))
             if row['batch_status']!='done':
@@ -308,7 +406,39 @@ def resume(database,pending_id,*,replan=False):
                     store.conn.execute('UPDATE pipeline_jobs SET output_json=NULL WHERE id=?',(job['id'],))
         store.conn.execute('DELETE FROM pipeline_job_failures WHERE job_id IN (SELECT id FROM pipeline_jobs WHERE batch_id=? AND output_json IS NULL)',(batch_id,))
         store.conn.execute("UPDATE pipeline_pending_materials SET status='running',updated_at=? WHERE id=?",(now(),pending_id))
+        if data.get('isolation_parent'):
+            store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL WHERE id=? AND status='paused_failure'",
+                               (data['isolation_parent'],))
         return {'status':'resumed','batch_id':batch_id}
+
+
+def _precedes(current,other):
+    # Resume/replan can replace a batch. Require stable pending order AND
+    # strictly separated original ranges (the same source order as catalog).
+    if (not current or current['id']>=other['id'] or other['status']!='open'
+            or other['batch_status'] not in ('done','waiting_materials')):
+        return False
+    earlier=json.loads(current['source_ids_json'])
+    later=json.loads(other['source_ids_json'])
+    return bool(earlier and later and max(earlier)<min(later))
+
+
+def _reserved_targets(conn,batch_id):
+    # A partial settlement retains even the jobs it already committed.
+    return {r[0] for r in conn.execute("""
+        SELECT base.value FROM pipeline_jobs j,json_each(j.output_json,'$.events') event,
+            json_each(event.value,'$.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_curator:%'
+        UNION
+        SELECT base.value FROM pipeline_jobs j,json_each(j.output_json,'$._host_curator_omission.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_curator:%'
+        UNION
+        SELECT base.value FROM pipeline_jobs j,json_each(j.request_json,'$.event.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_writer:%'
+        EXCEPT
+        SELECT old.value FROM fact_event_settlement_operations op,json_each(op.result_json,'$.items') item,
+            json_each(item.value,'$.superseded_item_ids') old WHERE op.operation_id=:batch
+    """,{'batch':batch_id})}
 
 
 def assert_targets_available(conn,batch_id,plans):
@@ -317,13 +447,33 @@ def assert_targets_available(conn,batch_id,plans):
     adopting={i for component,_,_ in plans for i in component.get('adopted_pending_ids',[])}
     bases={b for _,plan,_ in plans for event in plan['events'] for b in event['base_event_ids']}
     if not bases:return
-    for row in conn.execute("SELECT id,batch_id FROM pipeline_pending_materials WHERE status IN ('open','running') AND batch_id<>?",(batch_id,)):
-        if row['id'] in adopting:continue
-        for job in conn.execute("SELECT output_json,request_json FROM pipeline_jobs WHERE batch_id=? AND (role LIKE 'event_curator:%' OR role LIKE 'event_writer:%')",(row['batch_id'],)):
-            output=json.loads(job['output_json'] or '{}');request=json.loads(job['request_json'])
-            reserved={b for e in output.get('events',[]) for b in e.get('base_event_ids',[])}
-            reserved.update(request.get('event',{}).get('base_event_ids',[]))
-            if bases & reserved:raise FactEventSettlementBlockedError('旧 Event 仍有待补写材料，请先承接或完成待办 '+str(row['id']))
+    pending=conn.execute("""SELECT pm.id,pm.batch_id,pm.status,pm.source_ids_json,b.status AS batch_status,
+            json_extract(b.input_json,'$.resume_pending_id') AS resumed,
+            json_extract(b.input_json,'$.resume_target_ids') AS prior_targets
+        FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id
+        WHERE pm.status IN ('open','running') ORDER BY pm.id""").fetchall()
+    if not pending:return
+    current=next((row for row in pending if row['batch_id']==batch_id and row['id']==row['resumed']
+                  and row['batch_status']=='pending'),None)
+    prior=set(json.loads(current['prior_targets'] or '[]')) if current else set()
+    # Once the earlier update lands, the later reservation still protects its
+    # successor. This is only a conflict lookup; never retarget a frozen draft.
+    histories={base:set() for base in bases}
+    for base,old in conn.execute("""WITH RECURSIVE targets(base,id) AS (
+        SELECT value,value FROM json_each(?) UNION
+        SELECT t.base,e.predecessor_id FROM fact_event_replacement_edges e JOIN targets t ON e.successor_id=t.id
+    ) SELECT base,id FROM targets""",(encode(sorted(bases)),)):
+        histories[base].add(old)
+    for row in pending:
+        if row['batch_id']==batch_id or row['id'] in adopting:continue
+        reserved=_reserved_targets(conn,row['batch_id'])
+        if row['status']=='running' or row['batch_status']=='pending':
+            # A newly claimed replan may not have written its first job yet.
+            reserved.update(json.loads(row['prior_targets'] or '[]'))
+        for history in histories.values():
+            if not history & reserved:continue
+            if history & prior and _precedes(current,row):continue
+            raise FactEventSettlementBlockedError('旧 Event 仍有待补写材料，请先承接或完成待办 '+str(row['id'])+'。旧 Event 更新后，请对本批重切分。')
 
 
 def router_context(database,cards,recent,before_id):

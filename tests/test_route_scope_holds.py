@@ -7,6 +7,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 from test_public_features import settings, output_for, synthetic_runner, ingest
+from serein import work_tasks
 from serein.compat.raw_archive import raw_archive
 from serein.core.store import Store, encode
 from serein.deployment import save_settings
@@ -56,6 +57,60 @@ def api(settings,monkeypatch,callback):
         return {'choices':[{'message':{'content':result if isinstance(result,str) else encode(result)}}]}
     monkeypatch.setattr('serein.model_runtime.complete',complete)
     return calls
+
+
+def test_continue_during_scheduled_routing_runs_once_after_the_pass(settings,monkeypatch):
+    db=settings.database
+    Clock.value=Clock.value.replace(hour=2,minute=30)
+    seed(settings,start=Clock.value.replace(hour=1,minute=0),count=5)
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+    clicks=[]
+    def respond(request):
+        # Click twice during both the automatic and the manual pass.
+        if request['role'] in ('track_router','event_curator'):
+            for _ in range(2):
+                response=client.post('/v1/pipeline/next',json={'include_recent':True})
+                clicks.append((response.status_code,response.json()['status']))
+        return output_for(request['role'],request)
+    calls=api(settings,monkeypatch,respond)
+    assert asyncio.run(p.scheduled_advance(db))['status']=='waiting_settlement_window'
+    assert clicks==[(200,'running')]*2
+    task,=work_tasks.poll_work(db)
+    assert task['arguments']=={'include_recent':True}
+    def run():
+        return asyncio.run(work_tasks.execute(db,'pipeline',
+            lambda:work_tasks.work(settings,'pipeline',task['arguments']),queued_id=task['run_id']))
+    assert run()['events']==1
+    assert len(clicks)>=4
+    before=len(calls)
+    assert run()['status']=='busy'
+    assert not work_tasks.poll_work(db) and len(calls)==before
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==1
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==10
+
+
+@pytest.mark.parametrize('terminal',['blocked','needs_repair','error','cancel','pause'])
+def test_followup_cannot_leak_from_stopped_pass_to_later_tick(settings,terminal):
+    db=settings.database
+    async def stopped():
+        work_tasks.enqueue(db,'pipeline',{'include_recent':True},followup_if_running=True)
+        if terminal=='error':raise ValueError('synthetic failure')
+        if terminal=='cancel':raise asyncio.CancelledError
+        if terminal=='pause':
+            work_tasks.pause(db,'pipeline')
+            return {'status':'current'}
+        return {'status':terminal}
+    if terminal in ('error','cancel'):
+        with pytest.raises(ValueError if terminal=='error' else asyncio.CancelledError):
+            asyncio.run(work_tasks.execute(db,'pipeline',stopped))
+    else:
+        asyncio.run(work_tasks.execute(db,'pipeline',stopped))
+    assert not work_tasks.poll_work(db)
+    async def quiet():
+        return {'status':'settled_today'}
+    asyncio.run(work_tasks.execute(db,'pipeline',quiet))
+    assert not work_tasks.poll_work(db)
 
 
 def test_0300_producer_and_settlement_share_whole_envelopes(settings,monkeypatch):
@@ -140,6 +195,107 @@ def test_route_failure_budget_holds_scope_across_restart_new_raw_and_budget(sett
     assert len(calls)==2
     with Store(settings.database,read_only=True) as store:
         assert store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(paused['id'],)).fetchone()[0]=='routed'
+
+
+def park_unrouted(settings,monkeypatch):
+    db=settings.database
+    ingest(settings)
+    monkeypatch.setattr(p,'datetime',Clock)
+    attempts=[]
+    async def broken(role,request):
+        attempts.append(role)
+        raise OSError('synthetic routing failure')
+    for _ in range(2):
+        with pytest.raises(OSError):
+            asyncio.run(p.advance(db,include_recent=True,runner=broken))
+    assert asyncio.run(p.advance(db,include_recent=True,runner=broken))['status']=='retained'
+    assert attempts==['track_router']*3
+    return TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+
+
+def test_unrouted_hold_reports_waiting_chat_until_explicit_resume(settings,monkeypatch):
+    db=settings.database
+    client=park_unrouted(settings,monkeypatch)
+    assert not p.scope_holds(db)  # No additional work behind the retained originals.
+    ingest(settings,2)
+    async def forbidden(*args):pytest.fail('A parked Router was automatically retried')
+    assert asyncio.run(p.advance(db,include_recent=True,runner=forbidden))['status']=='blocked'
+    assert asyncio.run(p.scheduled_advance(db))['status']=='blocked'
+    state=client.get('/v1/pipeline/status').json()
+    assert state['status']=='blocked'
+    item,=state['pending_materials']
+    hold,=state['blocked_scopes']
+    assert item['kind']=='unrouted' and item['status']=='open'
+    assert hold['hold_status']=='unrouted' and hold['pending_id']==item['id']
+    assert hold['batch_id']==item['batch_id'] and hold['scope']==item['scope']
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute('SELECT completed FROM pipeline_schedule').fetchone()[0]==0
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==0
+    seed(settings,session='other',start=Clock.value-timedelta(hours=2),count=1)
+    def advance():
+        return asyncio.run(p.advance(db,include_recent=True,runner=synthetic_runner))
+    assert advance()['events']==1
+    assert advance()['status']=='blocked'
+    assert client.post('/v1/pipeline/resume-pending',json={'pending_id':item['id']}).json()['status']=='resumed'
+    running=client.get('/v1/pipeline/status').json()
+    assert running['pending_materials'][0]['status']=='running'
+    assert [h['pending_id'] for h in running['blocked_scopes']]==[item['id']]
+    assert advance()['processed_originals']==2
+    assert client.get('/v1/pipeline/status').json()['blocked_scopes']==[]
+    assert advance()['processed_originals']==2
+    assert asyncio.run(p.scheduled_advance(db))['status']=='current'
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute('SELECT completed FROM pipeline_schedule').fetchone()[0]==1
+        assert store.conn.execute("SELECT count(*) FROM raw_processing WHERE outcome='settled'").fetchone()[0]==6
+
+
+def test_parked_daytime_router_reopens_only_the_blocked_day_until_web_resume(settings,monkeypatch):
+    db=settings.database
+    seed(settings,session='books',start=Clock.value.replace(hour=1,minute=0),count=5)
+    failing=True
+    calls=api(settings,monkeypatch,lambda r:'{broken' if failing else output_for(r['role'],r))
+    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
+    def tick():return asyncio.run(p.scheduled_advance(db))
+    assert tick()['status']=='current'
+    item,=client.get('/v1/pipeline/status').json()['pending_materials']
+    assert item['kind']=='unrouted' and item['status']=='open'
+    failing=False
+    seed(settings,session='books',start=Clock.value.replace(hour=2,minute=0),count=2)
+    assert tick()['status']=='blocked' and len(calls)==3
+    seed(settings,session='other',start=Clock.value.replace(hour=2,minute=1),count=2)
+    assert tick()['events']==1 and tick()['status']=='blocked'
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute('SELECT completed FROM pipeline_schedule').fetchone()[0]==0
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==4
+    assert client.post('/v1/pipeline/resume-pending',json={'pending_id':item['id']}).json()['status']=='resumed'
+    task=client.post('/v1/pipeline/next',json={'include_recent':True}).json()
+    asyncio.run(work_tasks.execute(db,'pipeline',lambda:work_tasks.work(settings,'pipeline',task['arguments']),
+                                   queued_id=task['run_id']))
+    assert client.get('/v1/pipeline/status').json()['blocked_scopes']==[]
+    before=len(calls)
+    assert tick()['status']=='current' and tick()['status']=='settled_today'
+    assert len(calls)==before
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute("SELECT count(*) FROM raw_processing WHERE outcome='settled'").fetchone()[0]==18
+
+
+def test_unrouted_hold_ignores_archived_unpaired_and_out_of_window_work(settings,monkeypatch):
+    db=settings.database
+    park_unrouted(settings,monkeypatch)
+    ingest(settings,2)
+    with Store(db) as store:
+        store.conn.execute("INSERT INTO pipeline_import_boundaries(upload_id,released) VALUES ('archive',0)")
+        store.conn.execute("UPDATE raw_events SET metadata_json=? WHERE id IN (3,4)",(encode({'import_upload_id':'archive'}),))
+    raw_archive(settings).ingest([{'session_id':'books','role':'user','text':'unpaired',
+        'source_event_id':'tail','created_at':'2025-01-03T00:00:00Z'}],source='test')
+    assert not p.scope_holds(db)
+    assert asyncio.run(p.scheduled_advance(db))['status']=='current'
+    seed(settings,session='books',start=Clock.value.replace(hour=3,minute=5),count=1)
+    assert asyncio.run(p.scheduled_advance(db))['status']=='settled_today'
+    assert asyncio.run(p.advance(db,include_recent=True,runner=synthetic_runner))['status']=='blocked'
+    with Store(db,read_only=True) as store:
+        assert store.conn.execute('SELECT released FROM pipeline_import_boundaries').fetchone()[0]==0
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==0
 
 
 def test_repair_is_scope_hold_and_schedule_never_reports_completion(settings,monkeypatch):

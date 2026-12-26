@@ -803,7 +803,7 @@ function sereinMemoryBridge() {
         response.setHeader("Content-Type","application/json; charset=utf-8");
         response.setHeader("Cache-Control","no-store");
         const action=request.url?.split("?")[0];
-          if(!(request.method==="GET" && (["/status","/progress"].includes(action) || /^\/(?:attempts|pending)\/\d+$/.test(action))) && !(request.method==="POST" && ["/next","/submit","/rebuild","/retry-image","/retry-batch","/restore-auto-boundary","/recovery-preview","/skip-batch","/rebatch","/resume-pending"].includes(action))) {
+          if(!(request.method==="GET" && (["/status","/progress"].includes(action) || /^\/(?:attempts|pending)\/\d+$/.test(action))) && !(request.method==="POST" && ["/next","/submit","/rebuild","/retry-image","/retry-batch","/restore-auto-boundary","/recovery-preview","/skip-batch","/rebatch","/resume-pending","/resolve-pending"].includes(action))) {
           response.statusCode=405;response.end(JSON.stringify({error:"method_not_allowed"}));return;
         }
         if(request.method==="POST" && (!String(request.headers["content-type"]).startsWith("application/json") ||
@@ -823,7 +823,7 @@ function sereinMemoryBridge() {
         response.setHeader("Cache-Control","no-store");
         const path=request.url?.split("?")[0] || "/";
         if(!(request.method==="GET" && path==="/") && !(request.method==="POST" &&
-           (path==="/preview" || path==="/retry-tagging" || /^\/upload%3A[a-f0-9]{64}\/(continue|pause|include-in-events|summarize|skip-summary)$/i.test(path)))) {
+           (path==="/inspect" || path==="/preview" || path==="/retry-tagging" || /^\/upload%3A[a-f0-9]{64}\/(continue|pause|undo-preview|undo|include-in-events|summarize|skip-summary)$/i.test(path)))) {
           response.statusCode=405;response.end(JSON.stringify({error:"method_not_allowed"}));return;
         }
         if(request.method!=="GET" && (!String(request.headers["content-type"]).startsWith("application/json") ||
@@ -831,8 +831,11 @@ function sereinMemoryBridge() {
           response.statusCode=403;response.end(JSON.stringify({error:"origin_not_allowed"}));return;
         }
         try {
-          const result=await callSereinBackend('/v1/imports'+(path==='/'?'':path),{
-            method:request.method,...(request.method==='POST'?{body:await readJsonBody(request,200_000_000)}:{}),
+          const controller=path==='/inspect'?new AbortController():null;
+          if(controller)response.once('close',()=>controller.abort());
+          const selected=request.method==='GET'?new URLSearchParams(request.url.split('?')[1]).get('selected'):null;
+          const result=await callSereinBackend('/v1/imports'+(path==='/'?'':path)+(selected?'?selected='+encodeURIComponent(selected):''),{
+            method:request.method,signal:controller?.signal,...(request.method==='POST'?{body:await readJsonBody(request,200_000_000)}:{}),
           },{timeout:120_000});
           response.statusCode=result.status;response.end(JSON.stringify(result.payload));
         } catch {response.statusCode=502;response.end(JSON.stringify({error:"import_unavailable"}));}
