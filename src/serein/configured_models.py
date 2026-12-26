@@ -1,4 +1,4 @@
-"""Resolve saved task selections without mutating TOML or reusing foreign vectors."""
+"""Resolve saved task selections without mutating TOML or mixing embedding spaces."""
 from .recall.index_safety import guarded_index
 import hashlib
 import json
@@ -6,7 +6,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
-from .deployment import read_settings, task_model, task_model_from_settings
+from .deployment import configured_models, read_settings, reranker_url, task_model_from_settings
 
 _prepare_lock = threading.Lock()
 _resources = Path(__file__).parent / 'resources'
@@ -35,8 +35,9 @@ def recall_settings(settings):
     return {**settings.recall, **read_settings(settings.database)['recall']}
 
 
-def effective_settings(settings, *, preparing=False):
-    saved = read_settings(settings.database)
+def effective_settings(settings, *, preparing=False, saved=None):
+    if saved is None:
+        saved = read_settings(settings.database)
     embedding = task_model_from_settings(saved, 'embedding')
     reranker = task_model_from_settings(saved, 'reranker')
     changes = {'recall': {**settings.recall, **saved['recall']}}
@@ -52,7 +53,7 @@ def effective_settings(settings, *, preparing=False):
             recall={**changes['recall'],'routing_file':str(root/'routes.json'),
                     'germany_policy_file':str(root/'policy.json')})
     if reranker:
-        changes['reranker']={'endpoint':reranker['base_url']+'/rerank','model':reranker['model'],'api_key':reranker.get('api_key',''),
+        changes['reranker']={'endpoint':reranker_url(reranker),'model':reranker['model'],'api_key':reranker.get('api_key',''),
                             **({'tokenizer':reranker['tokenizer']} if reranker.get('tokenizer') else {})}
     return replace(settings,**changes)
 
@@ -94,24 +95,42 @@ def memory_status(settings):
         return {'ready':False,'stage':stage,'reason':reason}
 
 
+def _reuse_candidates(settings, saved, model):
+    # A matching dimension alone does not establish a shared vector space.
+    fields = ('base_url', 'model', 'protocol', 'query_instruction', 'document_instruction', 'tokenizer', 'api_key')
+    key = tuple(model.get(field) or None for field in fields)
+    return dict.fromkeys(model_index(settings, entry) / 'index.sqlite'
+                         for entry in configured_models(saved)
+                         if tuple(entry.get(field) or None for field in fields) == key)
+
+
 @guarded_index
-def prepare_selected(settings, *, before_fill=None):
+def prepare_selected(settings, *, before_fill=None, reuse_existing_vectors=False):
     import httpx
     from .recall.index import build_index
     from .recall.vectors import fill_vectors
+    from .recall.policy import RecallPolicy
+    from .recall.embedding_pacing import index_pacer
     from .recall.passages import fill_passages
+    from .recall.reuse_vectors import compatible_index, copy_vectors
     from .semantic_setup import prepare
     from .adapters.embedding import EmbeddingSetupError, EmbeddingResponseError, check_response
-    model=task_model(settings.database,'embedding')
+    saved=read_settings(settings.database)
+    model=task_model_from_settings(saved,'embedding')
     if not model:raise EmbeddingSetupError('embedding_not_selected')
     if model.get('protocol')!='openai':raise EmbeddingSetupError('embedding_protocol_mismatch')
     with _prepare_lock:
-        effective=effective_settings(settings,preparing=True)
+        effective=effective_settings(settings,preparing=True,saved=saved)
         root=effective.index.parent;root.mkdir(parents=True,exist_ok=True)
         (root/'ready.json').unlink(missing_ok=True)
         # Discovery is explicit: clicking Prepare authorizes this provider request.
+        endpoint = effective.embedding['endpoint']
+        interval = RecallPolicy.from_config(effective.recall).embedding_min_interval_ms
+        pace = index_pacer(endpoint, interval)
         with httpx.Client(timeout=30,follow_redirects=False) as client:
-            response=client.post(model['base_url']+'/embeddings',json={'model':model['model'],'input':'dimension probe','encoding_format':'float'},
+            if pace is not None:
+                pace()
+            response=client.post(endpoint,json={'model':model['model'],'input':'dimension probe','encoding_format':'float'},
                 headers={'Authorization':'Bearer '+model['api_key']} if model.get('api_key') else {})
         check_response(response)
         try:
@@ -128,8 +147,13 @@ def prepare_selected(settings, *, before_fill=None):
         profile_file=root/'profile.json';profile_file.write_text(json.dumps(profile),'utf-8')
         prepared=prepare(effective,profile_file,_resources/'route-examples.json')
         if before_fill:before_fill(effective,profile)
+        source = None
+        if reuse_existing_vectors:
+            source = compatible_index(effective, _reuse_candidates(settings, saved, model),
+                                      {key:value for key,value in profile.items() if key != 'dimension'}, dimension)
+        reused_whole = copy_vectors(effective, source)
         whole=fill_vectors(effective)
-        passages=fill_passages(effective)
+        passages=fill_passages(effective, reuse_index=source) if source else fill_passages(effective)
         policy=json.loads((_resources/'recall-policy.json').read_text('utf-8'))
         policy['entity_database']='scope.sqlite'
         (root/'policy.json').write_text(json.dumps(policy,ensure_ascii=False),'utf-8')
@@ -142,4 +166,6 @@ def prepare_selected(settings, *, before_fill=None):
         (root/'ready.json').write_text(json.dumps({'profile':profile,'status':'ready',
             'recall_resources':recall_resource_version()}),'utf-8')
         return {'status':'ready','dimension':dimension,'routes':prepared['routes'],'vectors':whole,
-                'passages':passages,'scope_entities':len(entities)}
+                'passages':passages,'scope_entities':len(entities),
+                **({'vector_reuse': {'source_found': source is not None, 'whole': reused_whole,
+                                     'passages': passages.get('reused_prior_model', 0)}} if reuse_existing_vectors else {})}

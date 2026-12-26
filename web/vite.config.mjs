@@ -213,12 +213,15 @@ export function buildNarrativeSourceLedgers(items, metadata = {}) {
     for (const sourceId of item.linked_event_ids || []) {
       const id = String(sourceId);
       const source = eventById.get(id);
+      const status = source?.status || (source ? "active" : "missing");
+      const label = { archived: "已归档", superseded: "已替代", tombstoned: "已删除", deleted: "已删除",
+        missing: "未找到", unavailable: "读取失败" }[status];
       sourceLedger.push({
         source_type: "event",
         source_id: id,
-        title: String(source?.title || "未找到的 Event"),
+        title: label ? `${label} · ${source?.title || "Event"}` : String(source?.title || "未命名的 Event"),
         date: sourceDate(source?.local_date, source?.source_started_at, source?.created_at),
-        status: String(source?.status || (source ? "active" : "missing")),
+        status,
       });
     }
     for (const sourceId of item.linked_scene_ids || []) {
@@ -278,13 +281,19 @@ async function attachNarrativeSourceLedgers(items) {
     ...uniqueNarrativeSourceIds(items, "linked_darkroom_ids"),
   ]);
 
-  let events = [];
-  if (eventIds.length) {
+  const events = [];
+  for (let offset = 0; offset < eventIds.length; offset += 500) {
+    const ids = eventIds.slice(offset, offset + 500);
     const result = await callSereinDashboard("/api/fact-events/read-many", {
       method: "POST",
-      body: { item_ids: eventIds, include_sources: false, resolve_active_successors: false },
-    });
-    if (result.ok) events = Array.isArray(result.payload?.items) ? result.payload.items : [];
+      body: { item_ids: ids, include_sources: false, resolve_active_successors: false },
+    }).catch(() => null);
+    if (result?.ok && Array.isArray(result.payload?.items)) {
+      events.push(...result.payload.items);
+      for (const id of result.payload.deleted_item_ids || []) events.push({ item_id: id, status: "deleted" });
+    } else {
+      for (const id of ids) events.push({ item_id: id, status: "unavailable" });
+    }
   }
 
   let scenes = [];
@@ -792,7 +801,7 @@ function sereinMemoryBridge() {
         try {
           const result = await callSereinBackend(candidates || indexStatus || resumeIndex ? "/v1/settings" + request.url : prepare ? "/v1/settings/prepare-memory" : discovery ? "/v1/settings/models/discover" : template ? "/v1/settings/upstreams-template" : "/v1/settings", {
             method: request.method,
-            ...(request.method === "PATCH" || resumeIndex || template || discovery ? { body: await readJsonBody(request, 256_000) } : {}),
+            ...(request.method === "PATCH" || prepare || resumeIndex || template || discovery ? { body: await readJsonBody(request, 256_000) } : {}),
           }, {timeout: prepare ? 600_000 : 30_000});
           response.statusCode = result.status; response.end(JSON.stringify(result.payload));
         } catch {
@@ -871,6 +880,24 @@ function sereinMemoryBridge() {
           response.statusCode = 502; response.end(JSON.stringify({ error: "personal_save_unavailable" }));
         }
       });
+      server.middlewares.use("/__serein/live/memory-page", async (request, response) => {
+        response.setHeader("Content-Type", "application/json; charset=utf-8");
+        if (request.method !== "POST") { response.statusCode = 405; response.end(); return; }
+        try {
+          const body = await readJsonBody(request);
+          const upstream = body.detailId
+            ? await callSereinDashboard("/api/fact-events/read-many", {
+                method: "POST", body: { item_ids: [body.detailId], include_sources: true },
+              })
+            : await callSereinDashboard("/api/serein/memory-page", { method: "POST", body });
+          response.statusCode = upstream.status;
+          response.end(JSON.stringify(upstream.payload));
+        } catch {
+          response.statusCode = 502;
+          response.end(JSON.stringify({ error: "memory_page_unavailable" }));
+        }
+      });
+
       server.middlewares.use("/__serein/live/memory-scenes", async (request, response) => {
         response.setHeader("Content-Type", "application/json; charset=utf-8");
         if (request.method !== "POST") {

@@ -55,7 +55,11 @@ def retry_failed_image(database, sha256):
         store.conn.execute('DELETE FROM pipeline_image_failures WHERE sha256=?',(sha256,))
         # A new generation must not reuse a completed downstream task or its
         # earlier host deferral. The raw archive and successful receipts survive.
-        store.conn.execute("UPDATE pipeline_batches SET status='superseded_image_retry' WHERE status IN ('pending','routed','needs_repair') AND EXISTS (SELECT 1 FROM json_each(input_json,'$.components') c, json_each(c.value,'$.unavailable_images') i WHERE json_extract(i.value,'$.sha256')=?)",(sha256,))
+        from .extensions.pipeline_pending import supersede_batches
+        supersede_batches(store.conn, 'superseded_image_retry', """
+            status IN ('pending','routed','needs_repair') AND EXISTS (
+                SELECT 1 FROM json_each(input_json,'$.components') c, json_each(c.value,'$.unavailable_images') i
+                WHERE json_extract(i.value,'$.sha256')=?)""", (sha256,))
         store.conn.execute("DELETE FROM pipeline_routes WHERE raw_id IN (SELECT p.raw_id FROM pipeline_route_provenance p JOIN pipeline_batches b ON b.id=p.batch_id WHERE b.status='superseded_image_retry')")
         store.conn.execute("DELETE FROM pipeline_route_provenance WHERE batch_id IN (SELECT id FROM pipeline_batches WHERE status='superseded_image_retry')")
         from .core.store import encode

@@ -248,10 +248,13 @@ def test_import_boundary_keeps_concurrent_new_chats_and_retires_mixed_plan(setti
         all_rows=[p.message(r) for r in store.conn.execute('SELECT * FROM raw_events ORDER BY id')]
         frozen={'contract':p.CONTRACT,'messages':all_rows,'routing_messages':all_rows,'scope':'old'}
         store.conn.execute('INSERT INTO pipeline_batches(id,scope,input_json) VALUES (?,?,?)',('old-mixed','old',encode(frozen)))
+        p.pending_materials.retain(store.conn, {'id':'old-mixed','scope':'old'}, frozen,
+                                   [r['id'] for r in all_rows], 'mixed plan')
         store.conn.execute("DELETE FROM raw_processing WHERE outcome='archived_only'")
     p.initialize(settings.database)  # Upgrade recovers historical import membership.
     with Store(settings.database) as store:
         assert store.conn.execute("SELECT status FROM pipeline_batches WHERE id='old-mixed'").fetchone()[0]=='superseded_import_boundary'
+        assert p.pending_materials.entries(store.conn)[0]['status']=='resolved_skipped'
         assert store.conn.execute("SELECT count(*) FROM raw_processing WHERE outcome='archived_only'").fetchone()[0]==0
         assert store.conn.execute('SELECT released FROM pipeline_import_boundaries WHERE upload_id=?',(upload['id'],)).fetchone()[0]==0
     batch=p.new_batch(settings.database,True)
@@ -529,16 +532,36 @@ def test_auto_pause_does_not_route_originals_or_replace_progress(settings,monkey
     with Store(settings.database,read_only=True) as store:assert '\n'.join(store.conn.iterdump())==before
 
 
+def test_image_retry_releases_only_matching_reservations(settings):
+    from serein.image_transcription import retry_failed_image
+    p.initialize(settings.database)
+    ingest(settings,1)
+    with Store(settings.database) as store:
+        store.conn.execute("INSERT INTO pipeline_image_failures(sha256,updated_at) VALUES (?,datetime('now'))", ('a'*64,))
+        for raw_id, name in enumerate(('a','b'),1):
+            data={'components':[{'unavailable_images':[{'sha256':name*64}]}]}
+            store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json) VALUES (?,?,?)",(name,name,encode(data)))
+            p.pending_materials.retain(store.conn, {'id':name,'scope':name}, {}, [raw_id], 'image failure')
+    retry_failed_image(settings.database, 'a'*64)
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute("SELECT status FROM pipeline_batches WHERE id='a'").fetchone()[0]=='superseded_image_retry'
+        assert [r[0] for r in store.conn.execute("SELECT batch_id FROM pipeline_pending_materials WHERE status='open'")]==['b']
+        assert not store.conn.execute('SELECT 1 FROM raw_processing').fetchone()
+
+
 def test_enabling_auto_pipeline_starts_after_latest_original_and_reenable_moves_boundary(settings):
     p.initialize(settings.database)
     save_settings(settings.database,{'pipeline':{'auto_enabled':False}})
     ingest(settings,1)
     with Store(settings.database) as store:
         store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json) VALUES ('old-pending','scope','{}')")
+        p.pending_materials.retain(store.conn, {'id':'old-pending','scope':'scope'}, {}, [1,2], 'old plan')
+        store.conn.execute("UPDATE pipeline_pending_materials SET status='running'")
     save_settings(settings.database,{'pipeline':{'auto_enabled':True}})
     with Store(settings.database,read_only=True) as store:
         assert [tuple(row) for row in store.conn.execute('SELECT raw_id,outcome FROM raw_processing ORDER BY raw_id')]==[(1,'auto_boundary'),(2,'auto_boundary')]
         assert store.conn.execute("SELECT status FROM pipeline_batches WHERE id='old-pending'").fetchone()[0]=='superseded_auto_boundary'
+        assert p.pending_materials.entries(store.conn)[0]['status']=='resolved_skipped'
         boundary=json.loads(store.conn.execute("SELECT value_json FROM background_state WHERE name='pipeline_auto_boundary'").fetchone()[0])
         assert boundary['raw_id']==2 and boundary['skipped_originals']==2
     ingest(settings,2)

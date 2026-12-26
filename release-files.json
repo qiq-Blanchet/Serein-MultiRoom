@@ -643,5 +643,12 @@
   "tests/test_cache_repair_followup.py",
   "tests/test_anthropic_cache_layout.py",
   "tests/test_anthropic_thinking_compat.py",
-  "tests/test_anthropic_usage_compat.py"
+  "tests/test_anthropic_usage_compat.py",
+  "src/serein/api/memory_page.py",
+  "src/serein/recall/reuse_vectors.py",
+  "web/src/components/MemoryPager.jsx",
+  "tests/test_memory_page.py",
+  "tests/test_resume_snapshot.py",
+  "src/serein/recall/embedding_pacing.py",
+  "web/tests/recall-trial.test.mjs"
 ]

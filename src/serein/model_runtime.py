@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 import httpx
 from .chat_context import ClientContext
-from .deployment import task_model
+from .deployment import read_settings, structured_task_model, task_model
 from .timeout_diagnostics import annotate_timeout
 
 
@@ -335,7 +335,11 @@ def normalize_response(model, result):
         return result
     message = ClientContext()._anthropic_response_body_to_openai_message(result)
     if message is None:
-        raise ValueError('Upstream returned no assistant message')
+        if 'anthropic_max_tokens' in model and isinstance(result, dict) and result.get('stop_reason') == 'max_tokens':
+            # Even a stop before the first text block must reach the task as length.
+            message = {'role':'assistant', 'content':None}
+        else:
+            raise ValueError('Upstream returned no assistant message')
     reason = {'end_turn':'stop', 'stop_sequence':'stop', 'tool_use':'tool_calls', 'max_tokens':'length'}.get(result.get('stop_reason'), 'stop')
     usage = result.get('usage', {})
     return {'id':result.get('id',''), 'object':'chat.completion', 'created':int(time.time()), 'model':model['model'],
@@ -469,7 +473,8 @@ class TaskClient:
         self.database=database;self.task=task;self.chat=SimpleNamespace(completions=self)
 
     async def create(self, **payload):
-        model=task_model(self.database,self.task)
+        model = (structured_task_model(read_settings(self.database), self.task) if self.task == 'relations'
+                 else task_model(self.database, self.task))
         if not model:raise ValueError('Select a model for '+self.task)
         extra = payload.pop('extra_body', None)
         if extra:

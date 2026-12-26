@@ -19,6 +19,21 @@ def initialize(conn):
         resolved_event_ids_json TEXT NOT NULL DEFAULT '[]')''')
 
 
+def supersede_batches(conn, status, where, params=()):
+    """Release only reservations owned by plans retired in this transaction."""
+    rows = conn.execute(f"SELECT id FROM pipeline_batches WHERE {where}", params).fetchall()
+    if not rows:
+        return
+    batches = encode([row[0] for row in rows])
+    conn.execute("UPDATE pipeline_batches SET status=? WHERE id IN (SELECT value FROM json_each(?))",
+                 (status, batches))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_pending_materials'").fetchone():
+        resolution = 'resolved_rebuilt' if status == 'superseded_image_retry' else 'resolved_skipped'
+        conn.execute("""UPDATE pipeline_pending_materials SET status=?,updated_at=?
+            WHERE status IN ('open','running') AND batch_id IN (SELECT value FROM json_each(?))""",
+            (resolution, now(), batches))
+
+
 def retain_legacy_batches(conn):
     """Expose old unfinished work even before the first post-upgrade model run."""
     from . import pipeline as p
@@ -183,12 +198,16 @@ def entries(conn, *, limit=100):
         pending_ids=set(ids)
         source=[m for m in data.get('routing_messages',[]) if m['id'] in pending_ids]
         attempt=last_attempt(conn,row['batch_id'],data,compact=True)
+        can_skip = row['batch_status'] in ('pending','paused_failure','retry_wait','routing_only','needs_repair','waiting_materials','done')
+        if row['batch_status'].startswith('superseded_') and row['status'] in ('open','running'):
+            can_skip = bool(ids) and conn.execute("""SELECT count(*) FROM raw_processing
+                WHERE raw_id IN (SELECT value FROM json_each(?))""", (row['source_ids_json'],)).fetchone()[0] == len(ids)
         result.append({key:row[key] for key in ('id','batch_id','scope','status','kind','reason','updated_at')} |
             {'source_ids':ids,'originals':len(ids),'original_chars':sum(len(m['content']) for m in source),
              'locator':source_locator(source),'batch_status':row['batch_status'],
              'settlement':saved_settlement(conn,row,row['settlement']),
              'resume_requires_replan':resume_requires_replan(conn,row,data,pending_ids),
-             'can_skip':row['batch_status'] in ('pending','paused_failure','retry_wait','routing_only','needs_repair','waiting_materials','done') and row['status'] in ('open','running'),
+             'can_skip':can_skip and row['status'] in ('open','running'),
              'summary':'；'.join(str(c.get('subject',''))+': '+str(c.get('throughline','')) for c in cards)[:240],
              'last_attempt':dict(attempt) if attempt else None,
              'resolved_event_ids':json.loads(row['resolved_event_ids_json'])})

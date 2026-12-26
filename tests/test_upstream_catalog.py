@@ -123,6 +123,18 @@ def test_index_status_distinguishes_missing_selection_and_provider_response(depl
     assert 'synthetic-private-body' not in json.dumps(state)
 
 
+def test_stale_template_cannot_replace_newer_catalog(deployment):
+    _, client = deployment
+    original = client.get('/v1/settings').json()['settings_version']
+    saved = client.patch('/v1/settings',json={'upstreams':upstreams()}).json()
+    result = client.post('/v1/settings/upstreams-template',json={
+        'template':'upstreams: []', 'expected_version':original})
+    assert result.status_code == 400 and '设置已在其他页面更新' in result.json()['detail']
+    current = client.get('/v1/settings').json()
+    assert current['settings_version'] == saved['settings_version']
+    assert current['upstreams'] == saved['upstreams']
+
+
 def test_template_explains_url_and_binding_errors_separately(deployment):
     _, client = deployment
     def submit(url, models):
@@ -159,6 +171,42 @@ def test_upstream_keys_survive_save_and_alias_conflicts_are_atomic(deployment):
     assert task_model(settings.database,'chat',requested='a-smart')['api_key']==''
     invalid=client.post('/v1/settings/upstreams-template',json={'template':'gateway: {upstreams: [{api_key: never-echo-this-secret}]}'})
     assert invalid.status_code==400 and 'never-echo-this-secret' not in invalid.text
+
+
+def test_replace_catalog_and_all_task_models_atomically(deployment):
+    settings,client=deployment
+    roles=('writer','persona','dreams','relations','narrative_scout','operit_tagging','arc_linker',
+           'image_transcription','track_router','event_curator','event_writer')
+    catalog=[{'id':'provider','name':'Synthetic','base_url':'https://synthetic.invalid/v1',
+              'api_key':'synthetic-secret','models':['old-model','embedding','reranker']}]
+    initial=client.patch('/v1/settings',json={'upstreams':catalog,'assignments':{
+        **{role:'old-model' for role in roles},'embedding':'embedding','reranker':'reranker'},
+        'pipeline':{'execution_mode':'api'},'features':{'image_eyes':True}})
+    initial.raise_for_status()
+    public=initial.json()
+    replacement=public['upstreams']
+    for upstream in replacement:upstream.pop('api_key_configured',None)
+    replacement[0]['models']=['new-model','embedding','reranker']
+    # An old client that omits the summary assignments gets actionable task names,
+    # and the rejected request must leave both catalog and settings version intact.
+    failed=client.patch('/v1/settings',json={'expected_version':public['settings_version'],
+        'models':[],'upstreams':replacement,'assignments':{'writer':'new-model'}})
+    assert failed.status_code==400,failed.text
+    for label in ('图片转录 / 眼睛','原话 · 归线','原话 · 切分','原话 · Event 写作'):
+        assert label in failed.json()['detail']
+    assert 'synthetic-secret' not in failed.text
+    assert client.get('/v1/settings').json()['settings_version']==public['settings_version']
+    assert task_model(settings.database,'track_router')['model']=='old-model'
+    saved=client.patch('/v1/settings',json={'expected_version':public['settings_version'],
+        'models':[],'upstreams':replacement,'assignments':{role:'new-model' for role in roles}})
+    saved.raise_for_status()
+    for role in roles:
+        model=task_model(settings.database,role)
+        assert model['model']=='new-model'
+        assert model['api_key']=='synthetic-secret'
+    assert task_model(settings.database,'embedding')['model']=='embedding'
+    assert task_model(settings.database,'reranker')['model']=='reranker'
+    assert 'synthetic-secret' not in saved.text
 
 
 def test_streaming_routes_alias_to_its_upstream(deployment,monkeypatch):
@@ -211,6 +259,80 @@ def test_legacy_models_share_upstream_editor_and_keep_credentials(deployment):
     assert task_model(settings.database,'embedding')['api_key']=='synthetic-key'
     assert task_model(settings.database,'writer')['id']=='old-chat'
     assert client.get('/v1/models').json()['data'][0]['id']=='Named Provider/Chat'
+
+
+def test_matching_upstream_id_has_priority_over_another_providers_name(deployment):
+    settings, client = deployment
+    rows = [{'id':uid,'name':name,'api_key':key,'models':[model],'base_url':'https://example.invalid/v1'}
+            for uid,name,key,model in [('first','Alpha','synthetic-a','a'),('second','first','synthetic-b','b')]]
+    client.patch('/v1/settings',json={'upstreams':rows}).raise_for_status()
+    for row in rows:row.pop('api_key')
+    client.patch('/v1/settings',json={'upstreams':rows}).raise_for_status()
+    assert task_model(settings.database,'chat',requested='a')['api_key'] == 'synthetic-a'
+    assert task_model(settings.database,'chat',requested='b')['api_key'] == 'synthetic-b'
+    rows[0]['id']='brand-new'
+    rows[1].pop('id')
+    client.patch('/v1/settings',json={'upstreams':rows}).raise_for_status()
+    assert task_model(settings.database,'chat',requested='a')['api_key'] == ''
+    assert task_model(settings.database,'chat',requested='b')['api_key'] == 'synthetic-b'
+    # Renaming an existing upstream by ID frees its old name for a new, unrelated entry.
+    renamed = {**rows[1], 'id':'second', 'name':'Beta'}
+    fresh = {**rows[1], 'models':['fresh']}
+    saved = client.patch('/v1/settings',json={'upstreams':[fresh,renamed]}).json()
+    assert len({entry['id'] for entry in saved['upstreams']}) == 2
+    assert task_model(settings.database,'chat',requested='fresh')['api_key'] == ''
+    assert task_model(settings.database,'chat',requested='b')['api_key'] == 'synthetic-b'
+
+
+@pytest.mark.parametrize('env_key', [False, True])
+def test_changed_endpoint_requires_its_own_credential(deployment, monkeypatch, env_key):
+    settings, client = deployment
+    monkeypatch.setenv('SEREIN_TEST_OLD_KEY', 'synthetic-old')
+    entry = {'name':'example', 'base_url':'https://a.example/v1', 'models':['chat']}
+    entry.update({'api_key_env':'SEREIN_TEST_OLD_KEY'} if env_key else {'api_key':'synthetic-old'})
+    saved = client.patch('/v1/settings', json={'upstreams':[entry]}).json()['upstreams'][0]
+    saved.pop('api_key_configured')
+    saved['base_url'] = 'https://b.example/v1'
+    rejected = client.patch('/v1/settings',json={'upstreams':[saved]})
+    assert rejected.status_code == 400 and 'synthetic-old' not in rejected.text
+    assert task_model(settings.database,'chat')['base_url'] == entry['base_url']
+    monkeypatch.setenv('SEREIN_TEST_NEW_KEY','synthetic-new')
+    saved['api_key_env'] = 'SEREIN_TEST_NEW_KEY'
+    client.patch('/v1/settings',json={'upstreams':[saved]}).raise_for_status()
+    assert task_model(settings.database,'chat')['api_key'] == 'synthetic-new'
+    saved.update(base_url='https://c.example/v1',api_key='')
+    client.patch('/v1/settings',json={'upstreams':[saved]}).raise_for_status()
+    assert task_model(settings.database,'chat')['api_key'] == ''
+
+
+@pytest.mark.parametrize('section', ['upstream','models'])
+def test_legacy_changed_endpoint_cannot_reuse_saved_key(deployment, section):
+    _, client = deployment
+    def patch(url, **options):
+        entry = {'model':'one','base_url':url,**options}
+        body = [dict(entry,id='one',label='One')] if section=='models' else entry
+        return client.patch('/v1/settings',json={section:body})
+    patch('https://a.example/v1',api_key='synthetic-old').raise_for_status()
+    patch('https://a.example/v1/').raise_for_status()
+    assert patch('https://b.example/v1').status_code == 400
+    patch('https://b.example/v1',api_key='synthetic-new').raise_for_status()
+
+
+def test_template_replaces_legacy_catalog_and_preserves_selected_model(deployment):
+    settings, client = deployment
+    model = {'id':'old', 'label':'Legacy', 'model':'old-model', 'base_url':'https://old.example/v1',
+             'api_key':'synthetic-key'}
+    client.patch('/v1/settings', json={'models':[model], 'assignments':{'writer':'old'}}).raise_for_status()
+    group = client.get('/v1/settings').json()['upstreams'][0]
+    group.pop('api_key_configured')
+    def submit(groups):
+        return client.post('/v1/settings/upstreams-template', json={'template':json.dumps({'upstreams':groups})})
+    assert submit([]).status_code == 400
+    submit([group]).raise_for_status()
+    assert task_model(settings.database, 'writer')['api_key'] == 'synthetic-key'
+    client.patch('/v1/settings', json={'assignments':{'writer':''}}).raise_for_status()
+    submit([]).raise_for_status()
+    assert client.get('/v1/settings').json()['available_models'] == []
 
 
 def test_duplicate_display_names_are_rejected_and_distinct_secrets_not_merged(deployment):

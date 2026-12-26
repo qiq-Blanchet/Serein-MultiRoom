@@ -366,7 +366,7 @@ def _assert_pending_unreferenced(conn, batch_id, pending_id):
 
 def _settled_in_routing(conn, routing):
     return {r[0] for r in conn.execute("""SELECT raw_id FROM raw_processing
-        WHERE outcome IN ('settled','skipped','manual_skip','manual_ignore')
+        WHERE outcome IN ('settled','skipped','manual_skip','manual_ignore','auto_boundary','archived_only')
         AND raw_id IN (SELECT value FROM json_each(?))""", (encode([m['id'] for m in routing]),))}
 
 
@@ -432,12 +432,16 @@ def _pending_skip_scope(store, batch_id):
     row = store.conn.execute("""SELECT b.*,pm.scope AS pending_scope,pm.source_ids_json,pm.id AS pending_id
         FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id
         WHERE pm.batch_id=? AND pm.status IN ('open','running')""", (batch_id,)).fetchone()
-    if row is None or row['status'] not in (*RECOVERABLE, 'done'):
+    if row is None:
         return None
+    superseded = row['status'].startswith('superseded_')
+    if not superseded and row['status'] not in (*RECOVERABLE, 'done'):
+        return None
+    active = row['status'] in RECOVERABLE
     data = json.loads(row['input_json'])
     # A parent owns only unfinished children. Use the group recovery plan
     # rather than treating its committed siblings as a stale partial batch.
-    if data.get('isolated_groups') and row['status'] != 'done':
+    if data.get('isolated_groups') and active:
         return None
     routing = data.get('routing_messages', data.get('messages', []))
     stable = data.get('messages', routing)
@@ -445,10 +449,10 @@ def _pending_skip_scope(store, batch_id):
     processed = {r[0] for r in store.conn.execute(
         'SELECT raw_id FROM raw_processing WHERE raw_id IN (SELECT value FROM json_each(?))',
         (encode(sorted(owned)),))}
-    if row['status'] != 'done' and not processed:
+    if active and not processed:
         return None  # ordinary failed-batch recovery retains all existing guards
     _assert_pending_unreferenced(store.conn, batch_id, row['pending_id'])
-    if row['status'] != 'done' and data.get('isolation_parent'):
+    if active and data.get('isolation_parent'):
         raise Conflict('分组待办已有处理记录，请先核对原分组')
     ids = json.loads(row['source_ids_json'])
     selected = set(ids)
@@ -459,7 +463,9 @@ def _pending_skip_scope(store, batch_id):
             or not _same_scope(data, routing)):
         raise Conflict('无法确认待办原话范围，请先检查批次记录')
     remaining = selected - processed
-    if row['status'] != 'done' and not (owned - processed).issubset(selected):
+    if superseded and remaining:
+        raise Conflict('已被替代的批次只能结清全部原话已处理的待办')
+    if active and not (owned - processed).issubset(selected):
         raise Conflict('待办未覆盖本批全部未处理原话，不能关闭整个批次')
     if remaining:
         if 'messages' not in data:
@@ -522,7 +528,7 @@ def _close_pending_skip(store, scope):
     # routing producer. For unfinished plans, release their unprocessed routing
     # cache just as ordinary skip/rebuild does, including a parked question tail.
     discarded = []
-    if row['status'] != 'done':
+    if row['status'] in RECOVERABLE:
         data = json.loads(row['input_json'])
         owned = {m['id'] for m in data.get('messages', [])}
         for message in data.get('routing_messages', []):
@@ -556,7 +562,7 @@ def _close_pending_skip(store, scope):
                            (raw_id, 'manual_skip:'+row['id'], 'manual_skip'))
     result = {'status': 'skipped_batch', 'batch_id': row['id'],
               'skipped_originals': len(remaining), 'already_processed': len(messages)-len(remaining)}
-    if row['status'] != 'done':
+    if row['status'] in RECOVERABLE:
         previous = json.loads(row['result_json'] or '{}')
         audit = {**previous, 'status': 'processed', 'batch_id': row['id'], 'pending': 0,
                  'completed_at': now(), 'manual_skip': True, 'manual_skip_receipt': result,

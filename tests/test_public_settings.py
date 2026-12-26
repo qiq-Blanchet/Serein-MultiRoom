@@ -73,6 +73,7 @@ def test_passage_settings_are_optional_strict_and_independent(deployment):
         'direct_threshold': .65, 'body_candidate_threshold': .5, 'cue_candidate_threshold': .55,
         'direct_pool_limit': 20, 'passages_enabled': False, 'passage_min_chars': 500,
         'embedding_batch_size': 16, 'embedding_concurrency': 1, 'index_catch_up': False,
+        'embedding_min_interval_ms': 0,
         'cooldown_mode': 'rounds', 'cooldown_rounds': 5, 'cooldown_hours': 24,
     }
     for key, value in expected_defaults.items():
@@ -86,6 +87,10 @@ def test_passage_settings_are_optional_strict_and_independent(deployment):
             assert client.patch('/v1/settings',json={'recall':{field:value}}).status_code==422
             with pytest.raises(ValueError):save_settings(settings.database,{'recall':{field:value}})
     assert client.patch('/v1/settings',json={'recall':{'passages_enabled':False}}).json()['recall']['passage_min_chars']==800
+    saved=client.patch('/v1/settings',json={'recall':{'embedding_min_interval_ms':1500}})
+    assert saved.status_code==200 and client.get('/v1/settings').json()['recall']['embedding_min_interval_ms']==1500
+    assert client.patch('/v1/settings',json={'recall':{'embedding_min_interval_ms':-1}}).status_code==422
+
 
 
 def test_recall_threshold_persists_and_validates_without_repreparing(deployment):
@@ -570,6 +575,90 @@ def test_selected_embedding_prepares_separate_index(deployment,monkeypatch):
     assert prepared.index.is_file()
 
 
+def test_anthropic_task_limits_are_independent_and_below_explicit_request_limits(deployment):
+    from serein.deployment import structured_task_model
+    from serein.model_runtime import request_for
+
+    settings, client = deployment
+    model = {'id':'native', 'label':'Native', 'model':'synthetic', 'protocol':'anthropic',
+             'base_url':'http://127.0.0.1:9999/v1'}
+    roles = ('operit_tagging', 'relations', 'chat', 'dreams')
+    config = client.patch('/v1/settings', json={
+        'models':[model], 'assignments':dict.fromkeys(roles, 'native')}).raise_for_status().json()
+    assert config['anthropic_task_max_tokens'] == {'operit_tagging':4096, 'relations':4096}
+    for task, limit in [('operit_tagging', 3072), ('relations', 6144)]:
+        client.patch('/v1/settings', json={'anthropic_task_max_tokens':{task:limit}}).raise_for_status()
+    state = read_settings(settings.database)
+    assert state['anthropic_task_max_tokens'] == {'operit_tagging':3072, 'relations':6144}
+    for invalid in [{'relations':0}, {'operit_tagging':True}, {'chat':1024}]:
+        assert client.patch('/v1/settings', json={'anthropic_task_max_tokens':invalid}).status_code == 422
+
+    def payload(selected, **options):
+        return request_for(selected, {'messages':[{'role':'user', 'content':'Hello'}], **options})[2]
+
+    for task, limit in state['anthropic_task_max_tokens'].items():
+        selected = structured_task_model(state, task)
+        assert payload(selected)['max_tokens'] == limit
+        assert payload(selected, max_completion_tokens=777)['max_tokens'] == 777
+        assert payload(selected, max_tokens=555, max_completion_tokens=777)['max_tokens'] == 555
+    for task in ('chat', 'dreams'):
+        assert payload(task_model(settings.database, task))['max_tokens'] == 1024
+
+    client.patch('/v1/settings', json={'models':[{**model, 'protocol':'openai'}]}).raise_for_status()
+    for task in ('relations', 'operit_tagging'):
+        body = payload(structured_task_model(read_settings(settings.database), task))
+        assert 'max_tokens' not in body and 'max_completion_tokens' not in body
+
+
+@pytest.mark.parametrize('stop_reason, content, expected', [
+    ('end_turn', '{"domain":null,"entities":[],"edges":[]}', 'done'),
+    ('end_turn', 'synthetic-private-marker', 'JSON'),
+    ('max_tokens', '{"edges":', '截断'),
+    ('max_tokens', '{"domain":null,"entities":[],"edges":[]}', '截断'),
+    ('max_tokens', '', '截断'),
+])
+def test_anthropic_tagging_and_scene_jobs_report_actual_stop_reason(deployment, monkeypatch, stop_reason, content, expected):
+    import asyncio
+    from serein.compat.jobs import BackgroundJobs, update_scene_jobs
+    from serein.import_tagging import process
+
+    settings, client = deployment
+    client.patch('/v1/settings', json={'upstreams':[{
+        'name':'Example', 'protocol':'anthropic', 'base_url':'http://127.0.0.1:9999/v1',
+        'models':['tagger', 'linker']}], 'assignments':{'operit_tagging':'tagger', 'relations':'linker'}}).raise_for_status()
+    jobs = BackgroundJobs(settings, features={'relations'})
+    client.patch('/v1/settings', json={'anthropic_task_max_tokens':{'relations':5120}}).raise_for_status()
+    for title in ('Synthetic A', 'Synthetic B'):
+        client.post('/v1/tools/call', json={'name':'write_scene', 'arguments':{
+            'title':title, 'content':title + ' by the window.', 'cues':['window']}}).raise_for_status()
+
+    sent = []
+    def handle(request):
+        body = json.loads(request.content)
+        sent.append((request.url.path, body['model'], body['max_tokens']))
+        return httpx.Response(200, json={'stop_reason':stop_reason,
+            'content':[{'type':'text', 'text':content}] if content else []})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw:original(transport=httpx.MockTransport(handle), **kw))
+    for _ in range(2):
+        asyncio.run(process(settings.database))
+        asyncio.run(update_scene_jobs(settings, jobs.linker))
+    assert sorted(sent) == [('/v1/messages','linker',5120)] * 2 + [('/v1/messages','tagger',4096)] * 2
+    tagging = client.get('/v1/imports').raise_for_status().json()
+    failed = client.get('/api/scene-edge-proposals?status=error').raise_for_status().json()['failed_jobs']
+    if expected == 'done':
+        assert tagging['tagging'] == {'done':2} and not failed
+    else:
+        assert len(tagging['tagging_errors']) == len(failed) == 2
+        for entry in tagging['tagging_errors'] + failed:
+            assert expected in entry['error'] and 'synthetic-private-marker' not in entry['error']
+            if expected == '截断':
+                assert '配置' in entry['error'] and '输出上限' in entry['error']
+        reason = 'output_truncated' if expected == '截断' else 'invalid_json_contract'
+        assert all(job['attempts'][0]['status'] == reason for job in failed)
+
+
 def test_optional_jobs_use_selected_models(deployment,monkeypatch):
     import asyncio
     settings,client=deployment;configure(client)
@@ -1026,3 +1115,105 @@ def test_chat_entrypoint_missing_reasoning_no_longer_becomes_upstream_502(deploy
     assert response.json()['detail']['upstream_status']==400
     assert 'synthetic missing reasoning_content' not in response.text
     assert 'reasoning_content' not in captured[-1]['messages'][1]
+
+
+def test_prepared_route_editor_after_startup(deployment, monkeypatch):
+    from serein.compat.publication import recall_policy_data
+    from serein.configured_models import effective_settings
+
+    settings, client = deployment
+    endpoint = '/api/semantic-recall/routes'
+    assert client.get(endpoint).status_code == 404
+    assert configure(client).is_success
+    assert client.patch('/v1/settings', json={
+        'assignments': {'embedding': 'model-a', 'reranker': 'model-a'}}).is_success
+
+    original = httpx.Client
+    calls = []
+    def embed(request):
+        calls.append(request.url.path)
+        inputs = json.loads(request.content)['input']
+        return httpx.Response(200, json={'model': 'synthetic-model', 'data': [
+            {'index': i, 'embedding': [1., 0., 0., 0.]}
+            for i in range(len(inputs) if isinstance(inputs, list) else 1)]})
+
+    monkeypatch.setattr(httpx, 'Client',
+        lambda **options: original(transport=httpx.MockTransport(embed), **options))
+    assert client.post('/v1/settings/prepare-memory').is_success
+    effective = effective_settings(settings)
+    prepared_path = Path(effective.recall['routing_file'])
+    original_routes = prepared_path.read_bytes()
+    calls.clear()
+    prepared_path.write_text('{', 'utf-8')
+    assert client.get(endpoint).status_code == 409
+    assert not calls
+    prepared_path.write_bytes(original_routes)
+    response = client.get(endpoint)
+    assert response.is_success, response.text
+    data = response.json()
+    assert data['source_kind'] == 'prepared'
+    assert data['index_ready'] and data['boundary_index_ready']
+    assert {'typical', 'boundary'} == {u['role'] for r in data['routes'] for u in r['utterances']}
+    assert all('{ai_name}' not in u['text'] for r in data['routes'] for u in r['utterances'])
+    assert not calls and not list(settings.database.parent.rglob('active.json'))
+    assert recall_policy_data(effective)[0] is None
+
+    routes = data['routes']
+    routes[1]['threshold'] = .71
+    publish = {'routes': routes, 'expected_dataset_version': data['dataset_version']}
+    assert client.post(endpoint + '/publish', json=publish).status_code == 400
+    assert not calls and not list(settings.database.parent.rglob('active.json'))
+    publish['confirm'] = 'PUBLISH_SEMANTIC_ROUTES'
+    response = client.post(endpoint + '/publish', json=publish)
+    assert response.is_success, response.text
+    assert calls
+    assert response.json()['dataset_version'] == data['dataset_version'] + 1
+    assert client.get(endpoint).json()['source_kind'] == 'published'
+    assert client.post(endpoint + '/publish', json=publish).status_code == 409
+    publish['expected_dataset_version'] += 1
+    assert client.post(endpoint + '/publish', json=publish).is_success
+    published, _ = recall_policy_data(effective_settings(settings))
+    assert published['policy'] == json.loads(original_routes)['policy']
+    assert published['routes'][0]['threshold'] == .71
+    assert prepared_path.read_bytes() == original_routes
+
+
+def test_reranker_endpoint_override_is_saved_used_and_clearable(deployment):
+    from serein.adapters.reranker import RerankerClient
+    from serein.configured_models import effective_settings
+
+    settings, client = deployment
+    base = 'https://rerank.invalid/compatible-api/v1'
+    endpoint = base + '/reranks'
+    route = {'id': 'r', 'upstream_model': 'qwen3-rerank'}
+    upstream = {'id': 'provider', 'name': 'Provider', 'base_url': base, 'api_key': 'dummy',
+                'models': [route, {'id': 'chat', 'upstream_model': 'synthetic-chat'}]}
+    saved = client.patch('/v1/settings', json={'upstreams': [upstream],
+                                              'assignments': {'reranker': 'r', 'chat': 'chat'}})
+    assert saved.is_success, saved.text
+    assert effective_settings(settings).reranker['endpoint'] == base + '/rerank'
+
+    route['reranker_endpoint'] = endpoint
+    saved = client.patch('/v1/settings', json={'upstreams': [upstream]})
+    assert saved.is_success, saved.text
+    assert client.get('/v1/settings').json()['upstreams'][0]['models'][0]['reranker_endpoint'] == endpoint
+    assert task_model(settings.database, 'chat')['base_url'] == base
+
+    def handler(request):
+        assert str(request.url) == endpoint
+        assert request.headers['Authorization'] == 'Bearer dummy'
+        assert json.loads(request.content)['model'] == 'qwen3-rerank'
+        return httpx.Response(200, json={'results': [{'index': 0, 'relevance_score': .9}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as upstream_client:
+        rank = RerankerClient(**effective_settings(settings).reranker)
+        assert rank('synthetic query', [{'ref': 'event:1', 'title': 'test', 'body': 'synthetic text'}],
+                    client=upstream_client) == {'event:1': .9}
+
+    route['reranker_endpoint'] = 'https://unrelated.invalid/v1/reranks'
+    assert not client.patch('/v1/settings', json={'upstreams': [upstream]}).is_success
+    assert effective_settings(settings).reranker['endpoint'] == endpoint
+
+    route['reranker_endpoint'] = ''
+    assert client.patch('/v1/settings', json={'upstreams': [upstream]}).is_success
+    assert effective_settings(settings).reranker['endpoint'] == base + '/rerank'

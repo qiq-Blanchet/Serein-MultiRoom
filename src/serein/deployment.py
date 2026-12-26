@@ -29,6 +29,10 @@ DEFAULT_DOMAINS = [
 ]
 TASKS = ('chat', 'writer', 'embedding', 'reranker', 'relations', 'dreams', 'narrative_scout', 'event_pipeline',
          'persona', 'anti_retreat', 'track_router', 'image_transcription', 'event_curator', 'event_writer', 'operit_tagging', 'arc_linker')
+TASK_LABELS = {'chat':'聊天', 'writer':'Narrative Writer', 'embedding':'Embedding', 'reranker':'Reranker',
+               'relations':'Scene 关系', 'dreams':'梦境', 'narrative_scout':'叙事卷找材料', 'event_pipeline':'Event 整理',
+               'persona':'心绪/防撤退', 'track_router':'原话 · 归线', 'image_transcription':'图片转录 / 眼睛',
+               'event_curator':'原话 · 切分', 'event_writer':'原话 · Event 写作', 'operit_tagging':'打标', 'arc_linker':'Event · Arc 归档'}
 
 
 def read_from_store(store):
@@ -53,6 +57,8 @@ def read_from_store(store):
             'features': features,
             'clock': {**DEFAULT_CLOCK, **saved.get('clock', {})},
             'recall': saved.get('recall', {}),
+            'anthropic_task_max_tokens': {'operit_tagging':4096, 'relations':4096,
+                                          **saved.get('anthropic_task_max_tokens', {})},
             'resume': resume,
             'models': saved.get('models', []), 'upstreams': saved.get('upstreams', []),
             'tagging': saved.get('tagging', {'domains': DEFAULT_DOMAINS}),
@@ -70,10 +76,30 @@ def feature_enabled(database, name):
     return bool(read_settings(database)['features'].get(name,False))
 
 
+def reranker_url(model):
+    base = model['base_url']
+    endpoint = model.get('reranker_endpoint')
+    if not endpoint:
+        return base + '/rerank'
+
+    def origin(value):
+        url = urlsplit(value)
+        port = url.port if url.port is not None else (443 if url.scheme == 'https' else 80)
+        return url.scheme, url.hostname, port
+
+    # This request reuses the upstream's credentials. An override is a path
+    # on that upstream, not permission to send its API key to another origin.
+    url = urlsplit(endpoint)
+    if (url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password
+            or url.query or url.fragment or not url.path.strip('/') or origin(endpoint) != origin(base)):
+        raise ValueError('Reranker 完整地址必须是同一上游的 HTTP(S) 接口，不含账号密码、查询参数或片段。')
+    return endpoint
+
+
 def grouped_upstreams(state):
     """Present legacy connections in the same editor without losing credentials."""
     groups = deepcopy(state['upstreams'])
-    route_keys = ('id','label','dimension','query_instruction','document_instruction','tokenizer','reasoning_content_compat','reasoning_effort_conversion')
+    route_keys = ('id','label','dimension','query_instruction','document_instruction','tokenizer','reasoning_content_compat','reasoning_effort_conversion','reranker_endpoint')
     for model in state['models']:
         connection = {key:value for key,value in model.items() if key not in (*route_keys,'model')}
         group = next((item for item in groups if all(item.get(key, '') == connection.get(key, '')
@@ -138,6 +164,21 @@ def read_settings(database, *, public=False):
     return result
 
 
+def _merge_connection(previous, patch):
+    merged = {**previous, **patch}
+    if 'base_url' not in patch or patch['base_url'].rstrip('/') == previous.get('base_url', '').rstrip('/'):
+        return merged
+    # The editor sends the displayed environment variable back even when only the URL changed.
+    old_env = previous.get('api_key_env')
+    if old_env and merged.get('api_key_env') == old_env:
+        merged.pop('api_key_env')
+    if 'api_key' not in patch and (previous.get('api_key') or old_env):
+        if not merged.get('api_key_env'):
+            raise ValueError('上游地址已改变，请填写新地址的密钥、指定新的密钥环境变量或明确清除旧密钥后保存。')
+        merged.pop('api_key', None)
+    return merged
+
+
 def save_settings(database, changes):
     changes=deepcopy(changes)
     resume_changes=changes.get('resume') or {}
@@ -185,12 +226,18 @@ def save_settings(database, changes):
                 current['tagging'] = tagging
             elif section == 'models':
                 previous = {item['id']: item for item in current['models']}
-                current['models'] = [{**previous.get(item['id'], {}), **item} for item in values]
+                current['models'] = [_merge_connection(previous.get(item['id'], {}), item) for item in values]
             elif section == 'upstreams':
-                previous = {key: item for item in grouped_upstreams(read_from_store(store)) for key in (item.get('id'), item['name']) if key}
-                current['upstreams'] = [{**previous.get(item.get('id',item['name']), {}), **item} for item in values]
+                groups = grouped_upstreams(read_from_store(store))
+                by_id = {item['id']:item for item in groups if item.get('id')}
+                claimed = {item['id'] for item in values if item.get('id')}
+                by_name = {item['name']:item for item in groups if item.get('id') not in claimed}
+                current['upstreams'] = [_merge_connection(by_id.get(item['id'], {}) if item.get('id')
+                                                         else by_name.get(item['name'], {}), item) for item in values]
                 for item in current['upstreams']:
                     item.setdefault('id', uuid4().hex)
+            elif section == 'upstream':
+                current['upstream'] = _merge_connection(current['upstream'], values)
             else:
                 current[section].update(values)
         if current['features']['narrative_tools']:
@@ -210,6 +257,9 @@ def save_settings(database, changes):
         if changes.get('features',{}).get('anti_retreat') is False:
             store.conn.execute("UPDATE background_state SET value_json=json_set(value_json,'$.pending',json('{}'),'$.token','','$.running_until',0) WHERE name LIKE 'anti_retreat:%'")
         catalog = configured_models(current)
+        for item in catalog:
+            if item.get('reranker_endpoint'):
+                reranker_url(item)
         if any(item.get('reasoning_content_compat', 'auto') not in ('auto', 'on', 'off') for item in catalog):
             raise ValueError('Unknown reasoning content compatibility policy')
         if any(item.get('reasoning_effort_conversion', 'off') not in ('off', 'manual', 'proportional', 'adaptive') for item in catalog):
@@ -222,12 +272,7 @@ def save_settings(database, changes):
             raise ValueError('模型显示名称重复。请区分上游名称，或给同一上游内的模型设置不同别名。')
         missing_tasks = [task for task, value in current['assignments'].items() if value and value not in known]
         if missing_tasks:
-            labels = {'chat': '聊天', 'writer': 'Narrative Writer', 'embedding': 'Embedding', 'reranker': 'Reranker',
-                      'relations': 'Scene 关系', 'dreams': '梦境', 'narrative_scout': '叙事卷找材料', 'persona': '心绪/防撤退',
-                      'event_pipeline': 'Event 整理', 'track_router': '原话 · 归线', 'event_curator': '原话 · 切分',
-                      'event_writer': '原话 · Event 写作', 'image_transcription': '图片转录 / 眼睛',
-                      'operit_tagging': '打标', 'arc_linker': 'Event · Arc 归档'}
-            names = '、'.join(labels.get(task, '其他功能') for task in missing_tasks)
+            names = '、'.join(TASK_LABELS.get(task, '其他功能') for task in missing_tasks)
             raise ValueError('以下功能绑定的模型不在新的模型列表中：' + names + '。请保留对应模型的内部 ID，或先更改这些功能的模型选择并保存。')
         image_features = current['features']['image_transcription_async'], current['features']['image_eyes']
         if all(image_features):
@@ -255,9 +300,12 @@ def save_settings(database, changes):
         mode=current['pipeline']['execution_mode']
         if mode not in ('legacy','api','agent'):raise ValueError('Unknown Event execution mode')
         if mode=='api':
+            missing = [TASK_LABELS[role] for role in ('track_router','event_curator','event_writer')
+                       if not current['assignments'].get(role)]
+            if missing:
+                raise ValueError('API 自动摘要需要选择模型：' + '、'.join(missing))
             for role in ('track_router','event_curator','event_writer'):
                 model=next((item for item in catalog if item['id']==current['assignments'].get(role)),None)
-                if not model:raise ValueError('API 自动摘要需要为三个阶段选择模型')
                 if not model.get('api_key') and urlsplit(model['base_url']).hostname not in ('localhost','127.0.0.1','::1'):
                     raise ValueError('API 自动摘要所选上游缺少访问密钥')
         if not previous_auto_enabled and current['pipeline']['auto_enabled']:
@@ -280,7 +328,8 @@ def _advance_pipeline_auto_boundary(store, settings_version):
     inserted=store.conn.execute("INSERT OR IGNORE INTO raw_processing(raw_id,operation_id,outcome) "
         "SELECT id,?,'auto_boundary' FROM raw_events WHERE id<=?",(operation_id,cursor)).rowcount
     if store.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_batches'").fetchone():
-        store.conn.execute("UPDATE pipeline_batches SET status='superseded_auto_boundary' WHERE status='pending'")
+        from .extensions.pipeline_pending import supersede_batches
+        supersede_batches(store.conn, 'superseded_auto_boundary', "status='pending'")
     state={'raw_id':cursor,'skipped_originals':inserted,'moved_at':now(),'settings_version':settings_version}
     store.conn.execute("INSERT INTO background_state(name,value_json) VALUES ('pipeline_auto_boundary',?) "
                        "ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json",(encode(state),))
@@ -296,6 +345,14 @@ def expanded_identity(names):
 
 def task_model(database, task, *, requested=''):
     return task_model_from_settings(read_settings(database), task, requested=requested)
+
+
+def structured_task_model(state, task):
+    """Opt in only the import tagger and Scene linker, even when a model is shared."""
+    model = task_model_from_settings(state, task)
+    if model and model.get('protocol') == 'anthropic':
+        return {**model, 'anthropic_max_tokens': state['anthropic_task_max_tokens'][task]}
+    return model
 
 
 def task_model_from_settings(state, task, *, requested=''):

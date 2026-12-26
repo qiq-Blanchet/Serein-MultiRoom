@@ -253,8 +253,13 @@ def test_promoted_event_leaves_revision_inbox_and_future_scout_materials(live):
     before = Scout(settings)
     assert any(item['source_type'] == 'event' and item['source_id'] == event_id
                for item in asyncio.run(before._active_narrative_material_inventory()))
-    promoted = Application(settings).services.write('promote-event', 'promote_event', {
-        'event_id': event_id, 'expected_revision': 1,
+    from serein.core.event_mailbox import EventMailbox
+    services = Application(settings).services
+    entry = EventMailbox(settings.database).read(event_id)
+    selected = services.write('select-event', 'mailbox_select', {
+        'event_id': event_id, 'expected_revision': 1, 'expected_queue_revision': entry['queue_revision']})
+    promoted = services.write('promote-event', 'promote_event', {
+        'event_id': event_id, 'expected_revision': 1, 'expected_queue_revision': selected['queue_revision'],
         'title': '我记得的雨声', 'body_md': '那天的雨声还在。'})
     assert Scenes(settings.database).evidence(promoted['id'])['evidence_status'] == 'bound'
     with narrative_transaction(settings.database) as rolls:

@@ -128,6 +128,51 @@ def test_oauth_discovery_pkce_refresh_rotation_and_static_bearer(tmp_path):
         assert client.post('/serein/mcp', headers=headers, json=initialize).status_code == 200
 
 
+@pytest.mark.parametrize('callback', ['https://client.example:8443/return?existing=a%2Bb',
+                                      'http://[::1]:8123/return?existing=a%2Bb'])
+def test_browser_authorization_finishes_password_post_before_cross_origin_callback(tmp_path, callback):
+    settings = Settings(tmp_path/'memory.db')
+    with Store(settings.database):
+        pass
+    with TestClient(create_app(settings, token='synthetic-gateway-key'),
+                    base_url='https://memory.example', follow_redirects=False) as client:
+        local = 'https://memory.example/return'
+        registration = client.post('/register', json={'redirect_uris':[callback, local]}).json()
+        verifier = 'v' * 43
+        params = {'response_type':'code', 'client_id':registration['client_id'],
+                  'redirect_uri':callback, 'state':'same + & = 状态',
+                  'code_challenge':_challenge(verifier), 'code_challenge_method':'S256',
+                  'resource':'https://memory.example/serein/mcp'}
+        page = client.get('/authorize', params=params)
+        policy = page.headers['content-security-policy']
+        assert "form-action 'self';" in policy and 'client.example' not in policy
+        assert '<form method="post" action="/authorize">' in page.text
+        headers = {'Sec-Fetch-Mode':'navigate'}
+        data = {**params, 'gateway_key':'synthetic-gateway-key'}
+        for patch, expected in [({'gateway_key':'wrong'}, 401), ({'redirect_uri':callback + 'x'}, 400),
+                                ({'code_challenge_method':'plain'}, 400)]:
+            error = client.post('/authorize', headers=headers, data={**data, **patch})
+            assert error.status_code == expected
+            assert 'refresh' not in error.headers and 'location' not in error.headers
+
+        result = client.post('/authorize', headers=headers, data=data)
+        assert result.status_code == 200 and 'location' not in result.headers
+        assert result.headers['content-security-policy'] == policy
+        assert result.headers['referrer-policy'] == 'no-referrer'
+        assert result.headers['cache-control'] == 'no-store'
+        refresh = result.headers['refresh']
+        assert refresh.startswith('0; url=' + callback + '&')
+        query = parse_qs(urlsplit(refresh.removeprefix('0; url=')).query)
+        assert query == {'existing':['a+b'], 'state':[params['state']], 'code':[query['code'][0]]}
+        assert data['gateway_key'] not in refresh + result.text and query['code'][0] not in result.text
+        grant = {'grant_type':'authorization_code', 'client_id':params['client_id'],
+                 'redirect_uri':callback, 'code':query['code'][0], 'code_verifier':verifier}
+        assert client.post('/token', data=grant).status_code == 200
+        assert client.post('/token', data=grant).status_code == 400
+        same_site = client.post('/authorize', headers=headers, data={**data, 'redirect_uri':local})
+        assert same_site.status_code == 303 and same_site.headers['location'].startswith(local + '?')
+
+
 def test_oauth_rejects_open_redirect_bad_key_and_replayed_code(tmp_path):
     settings = Settings(tmp_path/'memory.db')
     with Store(settings.database):
@@ -146,6 +191,7 @@ def test_oauth_rejects_open_redirect_bad_key_and_replayed_code(tmp_path):
             'resource':'https://memory.example/serein/mcp'}
         mismatch = client.get('/authorize', params=params)
         assert mismatch.status_code == 400 and 'redirect_uri' in mismatch.text
+
         bad_consent = client.post('/authorize', data={**params, 'gateway_key':'synthetic-gateway-key'},
                                   follow_redirects=False)
         assert bad_consent.status_code == 400 and 'location' not in bad_consent.headers
@@ -170,75 +216,6 @@ def test_oauth_rejects_open_redirect_bad_key_and_replayed_code(tmp_path):
         assert replay.status_code == 400 and replay.json()['error'] == 'invalid_grant'
 
 
-@pytest.mark.parametrize(('callback', 'callback_origin'), [
-    ('https://chat.openai.com/aip/callback', 'https://chat.openai.com'),
-    ('https://client.example:8443/oauth/callback?existing=1', 'https://client.example:8443'),
-    ('http://127.0.0.1:9876/callback', 'http://127.0.0.1:9876'),
-    ('http://[::1]:9876/callback', None),
-])
-def test_oauth_consent_csp_allows_only_selected_callback_origin(tmp_path, callback, callback_origin):
-    settings = Settings(tmp_path/'memory.db')
-    with Store(settings.database):
-        pass
-    with TestClient(create_app(settings, token='synthetic-gateway-key'),
-                    base_url='https://memory.example') as client:
-        registration = client.post('/register', json={
-            'redirect_uris': [callback, 'https://other.example/callback'],
-        })
-        assert registration.status_code == 201
-        params = {'response_type':'code', 'client_id':registration.json()['client_id'],
-            'redirect_uri':callback, 'state':'exact-state',
-            'code_challenge':_challenge('v'*43), 'code_challenge_method':'S256',
-            'resource':'https://memory.example/serein/mcp'}
-        page = client.get('/authorize', params=params)
-        assert page.status_code == 200
-        directives = {part.strip().split()[0]: part.strip().split()[1:]
-                      for part in page.headers['content-security-policy'].split(';')}
-        form_sources = ["'self'"] + ([callback_origin] if callback_origin else [])
-        assert directives == {'default-src':["'none'"], 'form-action':form_sources,
-                              'base-uri':["'none'"], 'frame-ancestors':["'none'"]}
-        assert '<form method="post" action="/authorize">' in page.text
-        assert page.headers['referrer-policy'] == 'no-referrer'
-        assert page.headers['cache-control'] == 'no-store'
-        consent = client.post('/authorize', data={**params, 'gateway_key':'synthetic-gateway-key'},
-                              follow_redirects=False)
-        if callback_origin is None:
-            # CSP host-source syntax cannot represent IPv6 literals; the
-            # success document navigates independently of the submitted form.
-            from html.parser import HTMLParser
-
-            class CompletionPage(HTMLParser):
-                refresh = None
-                link = None
-
-                def handle_starttag(self, tag, attrs):
-                    attrs = dict(attrs)
-                    if tag == 'meta' and attrs.get('http-equiv') == 'refresh':
-                        self.refresh = attrs['content']
-                    if tag == 'a':
-                        self.link = attrs['href']
-
-            assert consent.status_code == 200
-            completion = CompletionPage()
-            completion.feed(consent.text)
-            assert completion.refresh == '0;url='+completion.link
-            assert consent.headers['referrer-policy'] == 'no-referrer'
-            assert "form-action 'none'" in consent.headers['content-security-policy']
-            assert 'synthetic-gateway-key' not in consent.text
-            destination = completion.link
-        else:
-            assert consent.status_code == 303
-            destination = consent.headers['location']
-        location = urlsplit(destination)
-        assert (location.scheme, location.netloc, location.path) == (
-            urlsplit(callback).scheme, urlsplit(callback).netloc, urlsplit(callback).path)
-        query = parse_qs(location.query)
-        assert query['state'] == ['exact-state'] and query['code'][0]
-        assert all(query[name] == values for name, values in parse_qs(urlsplit(callback).query).items())
-        assert 'gateway_key' not in query and 'synthetic-gateway-key' not in destination
-        assert 'other.example' not in page.headers['content-security-policy']
-
-
 @pytest.mark.parametrize('callback', [
     'https://*.example/callback',
     'https://client.example;form-action/callback',
@@ -248,7 +225,7 @@ def test_oauth_consent_csp_allows_only_selected_callback_origin(tmp_path, callba
     'https://client.example\\bad.example/callback',
     'https://client.example%20/callback',
 ])
-def test_oauth_rejects_unsafe_callback_csp_source(tmp_path, callback):
+def test_oauth_rejects_unsafe_callback(tmp_path, callback):
     settings = Settings(tmp_path/'memory.db')
     with Store(settings.database):
         pass
@@ -310,13 +287,17 @@ def test_oauth_cross_origin_redirect_in_chromium(tmp_path, callback_host, scheme
     tls = {}
     if scheme == 'https':
         openssl = shutil.which('openssl')
-        if not openssl:
-            pytest.skip('openssl required to generate a synthetic HTTPS certificate')
         cert, key = tmp_path/'certificate.pem', tmp_path/'key.pem'
-        subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-                        '-keyout', str(key), '-out', str(cert), '-days', '1',
-                        '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'],
-                       check=True, capture_output=True)
+        if openssl:
+            subprocess.run([openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                            '-keyout', str(key), '-out', str(cert), '-days', '1',
+                            '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'],
+                           check=True, capture_output=True)
+        else:
+            trustme = pytest.importorskip('trustme')
+            leaf = trustme.CA().issue_cert('localhost', '127.0.0.1')
+            leaf.cert_chain_pems[0].write_to_path(cert)
+            leaf.private_key_pem.write_to_path(key)
         tls = {'ssl_certfile':str(cert), 'ssl_keyfile':str(key)}
 
     settings = Settings(tmp_path/'browser-memory.db')
@@ -347,6 +328,13 @@ def test_oauth_cross_origin_redirect_in_chromium(tmp_path, callback_host, scheme
             while not server.started and thread.is_alive() and time.monotonic() < deadline:
                 time.sleep(.02)
             assert server.started
+            if callback_host == '::1':
+                # Some hosts allow binding ::1 but deny even local connections.
+                try:
+                    with socket.create_connection(('::1', callback_socket.getsockname()[1]), timeout=2):
+                        pass
+                except OSError as exc:
+                    pytest.skip(f'IPv6 loopback unavailable: {exc}')
             verifier = 'v'*43
             registration = httpx.post(origin+'/register', trust_env=False, verify=False, json={'redirect_uris':[redirect_uri]})
             assert registration.status_code == 201

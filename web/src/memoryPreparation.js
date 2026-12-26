@@ -47,6 +47,12 @@ export function memoryPreparationSummary(result = {}) {
       parts.push(`已有分段向量：已覆盖 ${coverage.covered} / ${coverage.passages} 段，缺失 ${coverage.missing} 段。此比例只统计已有分段，不代表所有长记忆均已分段。`);
     } else parts.push('分段向量覆盖情况未知。');
   } else parts.push('分段检索状态和向量覆盖情况未知。');
+  if (result.vector_reuse) {
+    const {source_found, whole, passages} = result.vector_reuse;
+    parts.push(source_found
+      ? `已从同一上游模型的旧索引复用：整篇 ${displayCount(whole)} 条、分段 ${displayCount(passages)} 段。`
+      : '未找到兼容的旧索引，按当前模型建立 / 补齐。');
+  }
   parts.push('实际新增为 0 可能是复用了已有向量，也可能是跳过了内容；请以覆盖和跳过情况为准。向量覆盖不保证每次都会召回，召回规则仍然生效。');
   return parts.join(' ');
 }
@@ -57,11 +63,11 @@ export function memoryAvailabilitySummary(config) {
     : '检索配置尚未通过检查。选择并保存 embedding 和 reranker 后，点击下方建立 / 补齐检索索引；准备失败后需重试。';
 }
 
-export async function prepareMemoryIndex({fetchImpl = fetch, loadSettings}) {
+export async function prepareMemoryIndex({fetchImpl = fetch, loadSettings, reuseExistingVectors = false}) {
   let message;
   try {
     const response = await fetchImpl('/__serein/settings/prepare-memory', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(reuseExistingVectors ? {reuse_existing_vectors: true} : {}),
     });
     if (!response.ok) throw new Error('prepare_failed');
     message = memoryPreparationSummary(await response.json());
@@ -77,6 +83,12 @@ export async function prepareMemoryIndex({fetchImpl = fetch, loadSettings}) {
   }
 }
 
+export function canPrepareIndex(state, now = Date.now()) {
+  if (!state || state.status === 'ready') return true;
+  return state.status === 'backoff' && state.operation === 'serein.configured_models.prepare_selected'
+    && Number.isFinite(state.retry_at) && state.retry_at * 1000 <= now;
+}
+
 export function indexSafetySummary(state = {}) {
   const reasons = {
     embedding_not_selected: '本次未发送 Embedding 请求。请在“设置 → 配置”选择并保存 Embedding 模型，然后恢复索引并重新建立。',
@@ -90,7 +102,7 @@ export function indexSafetySummary(state = {}) {
     attempt_limit: '已达到尝试上限。',
   };
   if (!state.status || state.status === 'ready') return '后台索引可用。';
-  const status = {paused:'已暂停', backoff:'等待退避', running:'处理中'}[state.status] || '状态待确认';
+  const status = {paused:'已暂停', backoff:canPrepareIndex(state) ? '可重新建立索引' : '等待重试', running:'处理中'}[state.status] || '状态待确认';
   let reason = reasons[state.reason] || '';
   if (['transient_provider_error', 'index_configuration_or_contract_error'].includes(state.reason) && Number.isInteger(state.provider_http_status)) {
     const code = state.provider_http_status;

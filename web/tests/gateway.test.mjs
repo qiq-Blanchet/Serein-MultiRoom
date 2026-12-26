@@ -28,15 +28,21 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     if(req.url.startsWith('/.well-known/oauth-') || ['/authorize','/token','/register'].includes(req.url)){
       res.writeHead(req.url==='/register'?201:200,{'Content-Type':'application/json'});res.end('{"oauth":true}');return;
     }
+    if(['/anthropic/v1/messages','/v1/messages','/anthropic/v1/models'].includes(req.url)){
+      if(req.headers['x-api-key']!=='synthetic-api-key'){res.writeHead(401);res.end('{}');return;}
+      if(req.url==='/anthropic/v1/models'){res.writeHead(200,{'Content-Type':'application/json'});res.end('{"data":[]}');return;}
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');return;
+    }
     if(req.headers.authorization!=='Bearer '+readFileSync(join(dir,'token'),'utf8').trim()){res.writeHead(401);res.end('{}');return;}
+    if(req.url==='/v1/imports/inspect'){
+      req.resume();res.once('close',disconnected.resolve);inspecting.resolve();return;
+    }
     if(req.url==='/v1/extensions/resume'){
       let raw='';req.on('data',chunk=>raw+=chunk);req.on('end',()=>{
         requests.push({path:req.url,body:JSON.parse(raw)});
         res.writeHead(200,{'Content-Type':'application/json'});res.end('{"status":"ok"}');
       });return;
-    }
-    if(req.url==='/v1/imports/inspect'){
-      req.resume();res.once('close',disconnected.resolve);inspecting.resolve();return;
     }
     if(req.url==='/api/hook/recall'){
       let raw='';req.on('data',chunk=>raw+=chunk);req.on('end',()=>{
@@ -72,6 +78,10 @@ test('gateway separates web auth from API auth, saves settings and streams respo
       res.end(JSON.stringify(query.has('identifier')
         ? {status:'ok',readable:true,document:{title:'Synthetic scene',body_md:'Complete material text'}}
         : {status:'ok',items:[{kind:'scene',id:'scene_test',title:'Synthetic scene',readable:true}],total:51,next_offset:null}));return;
+    }
+    if(req.url==='/v1/responses'){
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      res.end('event: response.completed\ndata: {"type":"response.completed"}\n\n');return;
     }
     if(req.url==='/v1/chat/completions'){
       res.writeHead(200,{'Content-Type':'text/event-stream'});res.write('data: {"part":1}\n\n');
@@ -110,6 +120,15 @@ test('gateway separates web auth from API auth, saves settings and streams respo
       assert.ok([200,201].includes(response.status));
       assert.ok(requests.some(r=>r.path===path&&r.method===method&&r.forwardedHost==='memory.example'&&r.forwardedProto==='https'));
     }
+    for(const path of ['/anthropic/v1/messages','/v1/messages']){
+      const nativeMessages=await fetch(base+path,{method:'POST',headers:{'x-api-key':'synthetic-api-key','Content-Type':'application/json'},body:'{}'});
+      assert.equal(nativeMessages.status,200);
+      assert.equal(await nativeMessages.text(),'event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      assert.equal((await fetch(base+path,{method:'POST',headers:{'x-api-key':'wrong'}})).status,401);
+    }
+    assert.deepEqual(await (await fetch(base+'/anthropic/v1/models',{headers:{'x-api-key':'synthetic-api-key'}})).json(),{data:[]});
+    assert.equal((await fetch(base+'/anthropic/v1/models')).status,401);
+    assert.equal((await fetch(base+'/v1/models',{headers:{'x-api-key':'synthetic-api-key'}})).status,401);
     const auth={Authorization:basic('password-one')};
     const page=await fetch(base,{headers:auth});assert.equal(page.status,200);
     assert.ok(!(await page.text()).includes('synthetic-api-key'));
@@ -310,7 +329,8 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     for(const action of ['continue','pause'])assert.equal((await fetch(base+'/__serein/imports/'+upload+'/'+action,{method:'POST',headers:postHeaders,body:'{}'})).status,200);
     assert.equal((await fetch(base+'/v1/models',{headers:auth})).status,401);
     assert.equal((await fetch(base+'/v1/models',{headers:{Authorization:'Bearer wrong'}})).status,401);
-    for(const [path,method] of [['/api/hook/recall','POST'],['/v1/host/deliveries','GET'],['/v1/host/deliveries','POST']]) {
+    for(const [path,method] of [['/api/hook/recall','POST'],['/api/ingest-raw','POST'],
+      ['/v1/host/deliveries','GET'],['/v1/host/deliveries','POST']]) {
       const body=method==='POST'?'{}':undefined;
       assert.equal((await fetch(base+path,{method,headers:{...auth,'Content-Type':'application/json'},body})).status,401);
       assert.equal((await fetch(base+path,{method,headers:{Authorization:'Bearer wrong','Content-Type':'application/json'},body})).status,401);
@@ -318,6 +338,15 @@ test('gateway separates web auth from API auth, saves settings and streams respo
       assert.equal(response.status,200);
       assert.ok(requests.some(r=>r.path===path&&r.method===method&&r.auth==='Bearer synthetic-api-key'));
     }
+    assert.equal((await fetch(base+'/api/ingest-raw',{method:'POST'})).status,401);
+    const beforeProtected = requests.length;
+    for (const [path,method] of [['/api/ingest-raw','GET'],['/api/ingest-raw','PUT'],['/api/ingest-raw/','POST'],
+      ['/api/search-raw','GET'],['/api/search-raw','POST'],['/__serein/live/diaries/entry','POST'],['/v1/imports','GET']]) {
+      const response=await fetch(base+path,{method,headers:{Authorization:'Bearer synthetic-api-key'}});
+      assert.equal(response.status,401,method+' '+path);
+      assert.match(response.headers.get('www-authenticate'),/^Basic /);
+    }
+    assert.equal(requests.length,beforeProtected);
     for (const path of ['/serein/mcp', '/serein/mcp/', '/mcp', '/mcp/']) {
       assert.equal((await fetch(base+path,{headers:auth})).status,401);
       assert.equal((await fetch(base+path,{headers:{Authorization:'Bearer wrong'}})).status,401);
@@ -332,6 +361,10 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     const reader=stream.body.getReader();const first=new TextDecoder().decode((await reader.read()).value);
     assert.ok(first.includes('part')&&!first.includes('[DONE]'));
     const second=new TextDecoder().decode((await reader.read()).value);assert.ok(second.includes('[DONE]'));
+    assert.equal((await fetch(base+'/v1/responses',{method:'POST',headers:auth,body:'{}'})).status,401);
+    const native=await fetch(base+'/v1/responses',{method:'POST',headers:{Authorization:'Bearer synthetic-api-key','Content-Type':'application/json'},body:'{"input":"hello","stream":true}'});
+    assert.match(await native.text(),/^event: response\.completed/);
+    assert.ok(requests.some(r=>r.path==='/v1/responses'&&r.auth==='Bearer synthetic-api-key'));
     const keyAction = (action, headers=postHeaders) => fetch(base+'/__serein/gateway-key/'+action,
       {method:'POST', headers, body:'{}'});
     assert.equal((await keyAction('copy', {'Content-Type':'application/json', Origin:base})).status,401);

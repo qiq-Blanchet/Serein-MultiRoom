@@ -760,6 +760,7 @@ def test_skip_rejects_half_processed_exchange_even_without_revision(settings):
 
 @pytest.mark.parametrize('path,outcome', [
     ('done', 'settled'), ('done', 'skipped'), ('done', 'manual_skip'), ('done', 'manual_ignore'),
+    ('done', 'auto_boundary'), ('done', 'archived_only'),
     ('resume', 'settled'), ('replan', 'skipped'), ('group', 'settled'),
 ])
 def test_skip_only_residual_reply_after_partial_settlement(settings, outcome, path):
@@ -825,10 +826,38 @@ def test_done_rejects_unfinished_or_unsettled_residual(settings, case):
             store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?', (encode(data), batch))
             store.conn.execute("UPDATE pipeline_pending_materials SET source_ids_json='[1]' WHERE id=?", (item['id'],))
         else:
-            store.conn.execute("INSERT INTO raw_processing VALUES (1,?,'archived_only')", (batch,))
+            store.conn.execute("INSERT INTO raw_processing VALUES (1,?,'unknown')", (batch,))
             store.conn.execute("UPDATE pipeline_pending_materials SET source_ids_json='[2]' WHERE id=?", (item['id'],))
     with pytest.raises(Conflict, match='完整问答'):
         recovery.recovery_preview(settings.database, batch, action='skip')
+
+
+@pytest.mark.parametrize('status', ['superseded_auto_boundary', 'superseded_import_boundary',
+                                    'superseded_image_retry', 'superseded_repair'])
+def test_superseded_skip_only_closes_fully_processed_reservation(settings, status):
+    from test_pipeline_pending import retained
+    item = retained(settings)
+    batch = item['batch_id']
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_batches SET status=? WHERE id=?", (status, batch))
+        store.conn.execute("INSERT INTO raw_processing VALUES (1,'boundary','auto_boundary')")
+        assert not pending.entries(store.conn)[0]['can_skip']
+    with pytest.raises(Conflict):
+        recovery.recovery_preview(settings.database, batch, action='skip')
+    with Store(settings.database) as store:
+        store.conn.execute("INSERT INTO raw_processing VALUES (2,'boundary','archived_only')")
+        assert pending.entries(store.conn)[0]['can_skip']
+    preview = recovery.recovery_preview(settings.database, batch, action='skip')
+    assert preview['skipped_originals'] == 0 and preview['already_processed'] == 2
+    before = {t: rows(settings, t) for t in ('raw_events', 'raw_processing', 'pipeline_batches',
+                                            'pipeline_routes', 'pipeline_route_provenance')}
+    result = asyncio.run(recovery.recover_batch(settings.database, batch, 'skip', 'SKIP_PIPELINE_BATCH',
+                                                skip_revision=preview['skip_revision']))
+    assert result['skipped_originals'] == 0
+    assert all(rows(settings, t) == old for t, old in before.items())
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT status FROM pipeline_pending_materials WHERE id=?',
+                                  (item['id'],)).fetchone()[0] == 'resolved_skipped'
 
 
 @pytest.mark.parametrize('reference', ['context', 'adopt'])

@@ -96,16 +96,16 @@ def initialize(database):
             pending_materials.initialize(store.conn)
             from ..imports import archive_imported_originals
             archive_imported_originals(store.conn)
+            # Imported history uses a compact upload boundary rather than thousands
+            # of per-message raw_processing rows. Retire only unfinished frozen plans
+            # that crossed one of those explicit boundaries.
+            pending_materials.supersede_batches(store.conn, 'superseded_import_boundary', """
+                status IN ('pending','needs_repair','routing_only','routed','paused_failure') AND EXISTS (
+                    SELECT 1 FROM json_each(input_json,'$.routing_messages') m
+                    JOIN pipeline_import_boundaries b
+                      ON b.upload_id=json_extract(m.value,'$.metadata.import_upload_id') AND b.released=0)""")
         from ..image_transcription import initialize_failures
         initialize_failures(store.conn)
-        # Imported history uses a compact upload boundary rather than thousands
-        # of per-message raw_processing rows. Retire only unfinished frozen plans
-        # that crossed one of those explicit boundaries.
-        store.conn.execute("""UPDATE pipeline_batches SET status='superseded_import_boundary'
-            WHERE status IN ('pending','needs_repair','routing_only','routed','paused_failure') AND EXISTS (
-                SELECT 1 FROM json_each(input_json,'$.routing_messages') m
-                JOIN pipeline_import_boundaries b
-                  ON b.upload_id=json_extract(m.value,'$.metadata.import_upload_id') AND b.released=0)""")
         # A code upgrade is not permission to rebuild frozen work or reset its
         # failure budget. Retain requests, outputs, provenance and existing holds.
         pending_materials.retain_legacy_batches(store.conn)

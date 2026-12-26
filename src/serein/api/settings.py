@@ -1,8 +1,8 @@
 from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer, ValidationError
 from ..deployment import read_settings, save_settings, TASKS, DEFAULT_FEATURES, DEFAULT_RESUME
-from typing import Literal
+from typing import Annotated, Literal
 from datetime import date
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -91,6 +91,8 @@ class ModelEntry(ModelConnection):
     tokenizer: TokenizerWindow | None = None
     query_instruction: str = Field(default='', max_length=1000)
     document_instruction: str = Field(default='', max_length=1000)
+    reranker_endpoint: str | None = Field(default=None, max_length=2000)
+    _reranker_endpoint = field_validator('reranker_endpoint')(api_base)
 
     @model_serializer(mode='wrap')
     def preserve_explicit_tokenizer_clear(self, handler):
@@ -111,6 +113,8 @@ class ModelRoute(BaseModel):
     tokenizer: TokenizerWindow | None = None
     query_instruction: str = Field(default='', max_length=1000)
     document_instruction: str = Field(default='', max_length=1000)
+    reranker_endpoint: str | None = Field(default=None, max_length=2000)
+    _reranker_endpoint = field_validator('reranker_endpoint')(api_base)
 
 
 class UpstreamEntry(ModelConnection):
@@ -256,6 +260,7 @@ class RecallPatch(BaseModel):
     passage_min_chars: int | None = Field(default=None, ge=1, le=100000, strict=True)
     embedding_batch_size: int | None = Field(default=None, ge=1, le=64, strict=True)
     embedding_concurrency: int | None = Field(default=None, ge=1, le=4, strict=True)
+    embedding_min_interval_ms: int | None = Field(default=None, ge=0, le=60000, strict=True)
     index_catch_up: bool | None = Field(default=None, strict=True)
     cooldown_mode: Literal['rounds', 'hours'] | None = None
     cooldown_rounds: int | None = Field(default=None, ge=1, le=10000, strict=True)
@@ -263,7 +268,7 @@ class RecallPatch(BaseModel):
 
     @field_validator('direct_threshold', 'body_candidate_threshold', 'cue_candidate_threshold',
                      'direct_pool_limit', 'passages_enabled', 'passage_min_chars',
-                     'embedding_batch_size', 'embedding_concurrency', 'index_catch_up',
+                     'embedding_batch_size', 'embedding_concurrency', 'embedding_min_interval_ms', 'index_catch_up',
                      'cooldown_mode', 'cooldown_rounds', 'cooldown_hours', mode='before')
     @classmethod
     def reject_null(cls, value):
@@ -280,6 +285,8 @@ class SettingsPatch(BaseModel):
     models: list[ModelEntry] | None = Field(default=None, max_length=50)
     upstreams: list[UpstreamEntry] | None = Field(default=None, max_length=50)
     assignments: dict[str, str] | None = None
+    anthropic_task_max_tokens: dict[Literal['operit_tagging', 'relations'],
+                                    Annotated[int, Field(gt=0, strict=True)]] | None = None
     features: dict[str, bool] | None = None
     resume: ResumePatch | None = None
     tagging: TaggingPatch | None = None
@@ -458,7 +465,7 @@ def routes(settings, auth):
         return {**read_settings(settings.database, public=True), 'recall':{key:getattr(policy,key) for key in
                 ('direct_threshold','body_candidate_threshold','cue_candidate_threshold',
                  'direct_pool_limit','passages_enabled','passage_min_chars',
-                 'embedding_batch_size','embedding_concurrency','index_catch_up',
+                 'embedding_batch_size','embedding_concurrency','embedding_min_interval_ms','index_catch_up',
                  'cooldown_mode','cooldown_rounds','cooldown_hours')},
                 'memory_ready': status['ready'], 'memory_status':status,
                 'index_status':index_status(settings.database)}
@@ -500,9 +507,12 @@ def routes(settings, auth):
         except IndexBlocked as error:
             raise HTTPException(409, str(error)) from None
 
+    class MemoryPreparation(BaseModel):
+        reuse_existing_vectors: StrictBool = False
+
     @router.post('/v1/settings/prepare-memory')
-    def prepare_memory():
-        return prepare_selected(settings)
+    def prepare_memory(body: MemoryPreparation | None = None):
+        return prepare_selected(settings, reuse_existing_vectors=True) if body and body.reuse_existing_vectors else prepare_selected(settings)
 
     from ..compat.publication import publication_configured
     if not publication_configured(settings,'domain_recall_policy'):
@@ -541,6 +551,7 @@ def routes(settings, auth):
             return read_domains()
 
     class TemplateInput(BaseModel):
+        expected_version: int | None = Field(default=None, ge=0)
         template: str = Field(min_length=1, max_length=256000)
 
     @router.post('/v1/settings/upstreams-template')
@@ -554,7 +565,7 @@ def routes(settings, auth):
                 raise HTTPException(400, '请提供包含 gateway.upstreams 列表的 YAML 或 JSON 模板。')
             if not isinstance(gateway['upstreams'], list):
                 raise HTTPException(400, 'gateway.upstreams 需要填写上游列表。')
-            patch = SettingsPatch(upstreams=gateway['upstreams'])
+            patch = SettingsPatch(models=[], upstreams=gateway['upstreams'], expected_version=body.expected_version)
         except yaml.YAMLError as error:
             mark = getattr(error, 'problem_mark', None)
             where = f'（第 {mark.line + 1} 行附近）' if mark else ''
@@ -564,6 +575,8 @@ def routes(settings, auth):
             where = f'第 {location[1] + 1} 个上游' if len(location) > 1 and isinstance(location[1], int) else '上游列表'
             if location[-1] == 'base_url':
                 message = '请在 base_url 填写纯 HTTP(S) 地址，去掉链接标记、账号密码、查询参数和片段。'
+            elif location[-1] == 'reranker_endpoint':
+                message = '请填写纯 HTTP(S) 重排地址，不含账号密码、查询参数和片段。'
             elif location[-1] == 'name':
                 message = '请填写有效的上游名称。'
             elif 'models' in location:
