@@ -5,9 +5,89 @@ import httpx
 import pytest
 
 from serein.core.store import Store
-from serein.model_runtime import safe_upstream_http_error
+from serein.model_runtime import log_upstream_http_error, safe_upstream_http_error
 from test_public_settings import deployment
 from test_chat_image_transport import PNG, REMOTE, configure_transport, install_transport
+
+
+def diagnostic(caplog):
+    records = [r.getMessage() for r in caplog.records if r.getMessage().startswith('upstream_http_error ')]
+    assert len(records) == 1 and len(records[0].splitlines()) == 1
+    return json.loads(records[0].split(' ', 1)[1])
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_messages_logs_limit_without_changing_client_error(deployment, monkeypatch, caplog, stream):
+    _, client = deployment
+    configure_transport(client, 'anthropic', operit=False)
+    message = 'Streaming is required for requests with max_tokens greater than 16384.'
+    def reject(request):
+        assert json.loads(request.content)['max_tokens'] == 64000
+        return httpx.Response(400, json={'error': {'type': 'invalid_request_error',
+            'code': 'invalid_max_tokens', 'message': message, 'details': 'private details'}})
+    install_transport(monkeypatch, reject)
+    response = client.post('/v1/messages', json={
+        'model': 'vision', 'messages': [{'role': 'user', 'content': 'private question'}],
+        'system': 'private instructions', 'stream': stream, 'max_tokens': 64000,
+        'thinking': {'type': 'disabled'}, 'tool_choice': {'type': 'tool', 'name': 'private_tool'},
+        'tools': [{'name': 'private_tool', 'input_schema': {'type': 'object',
+                   'properties': {'private_argument': {'type': 'string'}}}}]})
+    assert response.status_code == 400
+    assert response.json() == {'type': 'error', 'error': {'type': 'invalid_request_error',
+        'message': 'The upstream rejected the request. Check the configured provider/model supports the submitted inputs and options.'}}
+    assert diagnostic(caplog) == {'entry': 'messages', 'protocol': 'anthropic', 'host': 'provider.invalid',
+        'model': 'synthetic-vision', 'stream': stream, 'max_tokens': 64000, 'thinking.type': 'disabled',
+        'tool_choice': 'tool', 'tools_count': 1, 'status': 400,
+        'error': {'type': 'invalid_request_error', 'code': 'invalid_max_tokens', 'message': message}}
+    assert 'private' not in caplog.text and 'synthetic-key' not in caplog.text
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_responses_logs_only_safe_fragment(deployment, monkeypatch, caplog, stream):
+    _, client = deployment
+    configure_transport(client, 'openai', operit=False)
+    install_transport(monkeypatch, lambda request: httpx.Response(503, text=
+        'Service unavailable\nprivate question Bearer hidden-value'))
+    response = client.post('/v1/responses', json={'input': 'private question', 'stream': stream})
+    assert response.status_code == 502
+    record = diagnostic(caplog)
+    assert record['entry'] == 'responses' and record['stream'] is stream and record['status'] == 503
+    assert record['error']['message'].startswith('Service unavailable')
+    for text in ('hidden-value', 'private question', 'Bearer', 'synthetic-key', 'Service unavailable'):
+        assert text not in response.text
+        if text != 'Service unavailable':
+            assert text not in caplog.text
+
+
+def test_diagnostic_filters_echoes_credentials_and_untrusted_fields(caplog):
+    model = {'base_url': 'https://user:private@provider.invalid:8080/v1?key=hidden',
+             'model': 'vision', 'api_key': 'synthetic-key'}
+    payload = {'messages': [{'content': 'this is a test'}], 'system': 'long system text',
+               'tools': [{'parameters': {'value': 'input value'}}],
+               'thinking': {'type': 'private'}, 'tool_choice': 'hidden'}
+    message = ('Invalid request: this is a test; long system text; input value; synthetic-key; '
+               'sk-synthetic-example; https://host.invalid/?key=hidden; ' + 'too many tokens ' * 30)
+    log_upstream_http_error(httpx.Response(400, json={'error': {'message': message,
+        'type': 'Bearer private', 'code': 'synthetic-key'}}), model, payload, 'chat/completions')
+    record = diagnostic(caplog)
+    assert record['host'] == 'provider.invalid' and record['tool_choice'] is record['thinking.type'] is None
+    assert set(record['error']) == {'message'} and len(record['error']['message']) == 300
+    for text in ('private', 'hidden', 'this is a', 'long system text', 'input value', 'synthetic', 'host.invalid'):
+        assert text not in caplog.text
+
+
+@pytest.mark.parametrize('status', [200, 307])
+def test_diagnostic_ignores_non_errors(caplog, status):
+    log_upstream_http_error(httpx.Response(status), {}, {}, 'messages')
+    assert not caplog.records
+
+
+@pytest.mark.parametrize('secret', ['x-api-key: 123456', 'Bearer 123456', 'api_key=123456'])
+def test_diagnostic_removes_even_short_credentials(caplog, secret):
+    model = {'base_url': 'https://provider.invalid/v1', 'model': 'vision'}
+    log_upstream_http_error(httpx.Response(401, text='Invalid request. ' + secret), model, {}, 'messages')
+    assert diagnostic(caplog)['error']['message'] == 'Invalid request. [redacted]'
+    assert '123456' not in caplog.text
 
 
 @pytest.mark.parametrize('status,gateway,category', [
@@ -77,6 +157,9 @@ def test_rejected_image_request_returns_only_safe_classification(
     assert observation['request_status'] == 'failed' and observation['injected_bucket_ids'] == []
     exposed = response.text + json.dumps(dict(response.headers)) + observation['failure_reason'] + caplog.text
     assert all(secret not in exposed for secret in secrets)
+    record = diagnostic(caplog)
+    assert record['entry'] == 'chat/completions' and record['protocol'] == protocol
+    assert record['status'] == status and record['stream'] is stream
 
 
 @pytest.mark.parametrize('stream', [False, True])

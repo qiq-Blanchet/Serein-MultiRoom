@@ -25,6 +25,91 @@ class UpstreamError(ValueError):
         self.response = response
 
 
+# Providers can echo request data even in a plain-text error. Keep diagnostic
+# vocabulary and limits only, never fall back to logging arbitrary prose.
+_ERROR_WORDS = frozenset("""
+    a an and are as at be between by can cannot do does for from has in is it may must no not of on or
+    only please than that the this to was when with without you your
+    api bad equal exceed exceeded exceeds expected failed forbidden greater high invalid large less limit limited longer
+    low many maximum minimum missing more much operation operations out over overloaded provided range
+    received rejected request requests required requires response server service should smaller supplied
+    support supported take timeout too unavailable unknown unsupported use value valid error internal gateway
+    allowed enable enabled disabled set reduce retry try again rate length long short size seconds minutes
+    context window input output completion model messages content text system parameter parameters field
+    stream streaming non-streaming true false max_tokens max_output_tokens max_completion_tokens tokens
+    thinking budget_tokens tools tool tool_choice tool_use tool_result schema input_schema function type
+    non context_length_exceeded redacted
+""".split())
+
+
+def _error_summary(response, model, payload):
+    if len(response.content) > 65536:
+        return {}
+    try:
+        data = response.json()
+    except (ValueError, RecursionError):
+        data = {'message': response.content[:1024].decode('utf-8', 'replace')}
+    error = data.get('error', data) if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return {}
+    message = error.get('message')
+    message = message[:1024] if isinstance(message, str) else ''
+    fields = {}
+    for key in ('type', 'code'):
+        value = error.get(key)
+        if (isinstance(value, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,63}|[0-9]{1,6}', value)
+                and not re.search(r'sk_|token_|secret|password|bearer|api_key|[a-z0-9]{24}', value)):
+            fields[key] = value
+    if type(error.get('code')) is int and 0 <= error['code'] <= 999999:
+        fields['code'] = error['code']
+
+    def hide_echo(value):
+        nonlocal message
+        if isinstance(value, dict):
+            for name, item in value.items():
+                if name not in ('role', 'type'):
+                    hide_echo(item)
+        elif isinstance(value, list):
+            for item in value:
+                hide_echo(item)
+        elif isinstance(value, str) and 3 <= len(value) <= 1024:
+            message = message.replace(value, '[redacted]')
+            for key in ('type', 'code'):
+                if fields.get(key) == value:
+                    fields.pop(key)
+
+    hide_echo(model.get('api_key'))
+    for key in ('messages', 'system', 'instructions', 'input', 'tools', 'tool_choice'):
+        hide_echo(payload.get(key))
+    message = re.sub(r'(?i)\b(?:bearer|authorization|(?:x-)?api[_ -]?key|token|password|cookie)\b.*|https?://\S+',
+                     '[redacted]', ' '.join(message.split()))
+    message = re.sub(r"[\w-]+|[^\w .,;:!?()\[\]'<>+=-]+", lambda m: m[0] if m[0].lower() in _ERROR_WORDS
+                     or re.fullmatch(r'[0-9]{1,7}', m[0]) else '[redacted]', message)
+    if message:
+        fields['message'] = re.sub(r'(?:\[redacted\] *)+', '[redacted] ', message).strip()[:300]
+    return fields
+
+
+def log_upstream_http_error(response, model, payload, entry):
+    if not 400 <= response.status_code < 600:
+        return
+
+    def kind(value, allowed):
+        value = value.get('type') if isinstance(value, dict) else value
+        return value if isinstance(value, str) and value in allowed else None
+
+    tools = payload.get('tools')
+    limit = payload.get('max_tokens', payload.get('max_output_tokens', payload.get('max_completion_tokens')))
+    record = {'entry': entry, 'protocol': model.get('protocol', 'openai'),
+              'host': urlsplit(model['base_url']).hostname, 'model': model['model'],
+              'stream': bool(payload.get('stream')), 'max_tokens': limit if type(limit) is int else None,
+              'thinking.type': kind(payload.get('thinking'), ('enabled', 'disabled', 'adaptive', 'low', 'medium', 'high')),
+              'tool_choice': kind(payload.get('tool_choice'), ('auto', 'any', 'none', 'tool', 'function', 'required')),
+              'tools_count': len(tools) if isinstance(tools, list) else 0, 'status': response.status_code,
+              'error': _error_summary(response, model, payload)}
+    logger.warning('upstream_http_error %s', json.dumps(record, separators=(',', ':')))
+
+
 def safe_upstream_http_error(response):
     """Classify by status only; provider bodies/headers may contain private input."""
     status = response.status_code
@@ -365,6 +450,7 @@ async def complete(model, payload, *, window_id='', go_session_id=None, response
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=not codex) as client:
             response = await client.post(url, headers=headers, json=body)
             if not response.is_success:
+                log_upstream_http_error(response, model, body, 'responses' if responses else 'chat/completions')
                 raise UpstreamError(response)
             return response.json() if responses else normalize_response(model, response.json())
     except (httpx.TimeoutException,asyncio.CancelledError) as error:

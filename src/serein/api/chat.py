@@ -20,6 +20,7 @@ from ..chat_context import ClientContext
 from ..chat_trimming import trim_dialogue
 from ..optional_integrations import codex_runner_enabled
 from ..model_runtime import request_for, AnthropicStream, complete, UpstreamError, safe_upstream_http_error
+from ..model_runtime import log_upstream_http_error
 from ..model_runtime import anthropic_chat_defaults, ClaudeThinkingOptionsError
 from ..core.store import digest, encode, Conflict
 from .. import chat_resume
@@ -456,6 +457,7 @@ def routes(settings, services, auth):
                     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                         response = await client.post(url, headers=headers, json=payload)
                         if not response.is_success:
+                            log_upstream_http_error(response, model, payload, 'messages')
                             raise UpstreamError(response)
                         result = response.json()
                     message = context._anthropic_response_body_to_openai_message(result)
@@ -493,6 +495,8 @@ def routes(settings, services, auth):
             response = await client.send(client.build_request('POST',url,headers=headers,json=payload),stream=True)
             if not response.is_success:
                 await response.aread()
+                log_upstream_http_error(response, model, payload,
+                                        'messages' if anthropic else 'responses' if responses else 'chat/completions')
                 too_long = headers_out['X-Serein-Resume']=='loaded' and chat_resume.context_limit(response)
                 await response.aclose()
                 if too_long:
