@@ -477,7 +477,7 @@ def routes(settings, auth):
     @router.patch('/v1/settings')
     def save(body: SettingsPatch, response: Response):
         changes = body.model_dump(exclude_none=True)
-        if not codex_runner_enabled():
+        if ('models' in changes or 'upstreams' in changes) and not codex_runner_enabled():
             effective = {**read_settings(settings.database), **changes}
             if any(item.get('protocol') == 'codex' for section in ('models', 'upstreams')
                    for item in effective[section]):

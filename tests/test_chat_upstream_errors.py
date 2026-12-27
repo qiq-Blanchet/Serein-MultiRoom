@@ -76,6 +76,36 @@ def test_diagnostic_filters_echoes_credentials_and_untrusted_fields(caplog):
         assert text not in caplog.text
 
 
+def test_diagnostic_missing_metadata_and_deep_schema_drop_unchecked_echo(caplog):
+    schema = {'description': 'input value'}
+    for _ in range(40):
+        schema = {'items': [schema]}
+    response = httpx.Response(400, json={'error': {'message': 'input value', 'code': 'invalid_schema'}})
+    log_upstream_http_error(response, {}, {'tools': [schema]}, 'messages')
+    record = diagnostic(caplog)
+    assert record['host'] is None and record['model'] is None
+    assert record['status'] == 400 and record['error'] == {}
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_diagnostic_failure_preserves_error_and_closes_transport(deployment, monkeypatch, caplog, stream):
+    _, client = deployment
+    configure_transport(client, 'openai', operit=False)
+    upstream = httpx.Response(400, json={'error': {'message': 'private rejection'}})
+    clients = install_transport(monkeypatch, lambda request: upstream)
+
+    def broken_logger(*args):
+        raise RuntimeError('private logging failure')
+
+    monkeypatch.setattr('serein.model_runtime.logger.warning', broken_logger)
+    response = client.post('/v1/chat/completions', json={
+        'messages': [{'role': 'user', 'content': 'Synthetic question'}], 'stream': stream})
+    status, detail = safe_upstream_http_error(upstream)
+    assert response.status_code == status and response.json() == {'detail': detail}
+    assert upstream.is_closed and clients and all(item.is_closed for item in clients)
+    assert 'private' not in caplog.text
+
+
 @pytest.mark.parametrize('status', [200, 307])
 def test_diagnostic_ignores_non_errors(caplog, status):
     log_upstream_http_error(httpx.Response(status), {}, {}, 'messages')

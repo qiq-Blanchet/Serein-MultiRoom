@@ -48,7 +48,12 @@ def test_disabled_codex_can_be_read_and_removed(deployment, monkeypatch):
     monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: pytest.fail('Runner is disabled'))
     assert read_settings(settings.database)['upstreams'][0]['protocol'] == 'codex'
     assert client.get('/v1/settings').json()['upstreams'][0]['protocol'] == 'codex'
-    assert client.patch('/v1/settings', json={'features': {'current_time': True}}).status_code == 400
+    client.patch('/v1/settings', json={'features': {'current_time': True}}).raise_for_status()
+    saved = read_settings(settings.database)
+    assert saved['features']['current_time'] is True
+    assert saved['upstreams'][0]['protocol'] == 'codex'
+    assert client.patch('/v1/settings', json=patch).status_code == 400
+    assert client.patch('/v1/settings', json={'models': []}).status_code == 400
     discovery = client.post('/v1/settings/models/discover', json={**base, 'upstream_id': 'local'})
     assert discovery.status_code == 400
     for stream in (False, True):

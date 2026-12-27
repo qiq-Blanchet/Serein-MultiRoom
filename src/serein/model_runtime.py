@@ -63,15 +63,20 @@ def _error_summary(response, model, payload):
     if type(error.get('code')) is int and 0 <= error['code'] <= 999999:
         fields['code'] = error['code']
 
-    def hide_echo(value):
+    def hide_echo(value, depth=0):
         nonlocal message
+        if depth >= 32:
+            # An unchecked subtree could contain text echoed by the provider.
+            message = ''
+            fields.clear()
+            return
         if isinstance(value, dict):
             for name, item in value.items():
                 if name not in ('role', 'type'):
-                    hide_echo(item)
+                    hide_echo(item, depth + 1)
         elif isinstance(value, list):
             for item in value:
-                hide_echo(item)
+                hide_echo(item, depth + 1)
         elif isinstance(value, str) and 3 <= len(value) <= 1024:
             message = message.replace(value, '[redacted]')
             for key in ('type', 'code'):
@@ -91,6 +96,14 @@ def _error_summary(response, model, payload):
 
 
 def log_upstream_http_error(response, model, payload, entry):
+    try:
+        _log_upstream_http_error(response, model, payload, entry)
+    except Exception:
+        # Diagnostics must never interrupt transport cleanup or expose exception text.
+        return
+
+
+def _log_upstream_http_error(response, model, payload, entry):
     if not 400 <= response.status_code < 600:
         return
 
@@ -101,7 +114,7 @@ def log_upstream_http_error(response, model, payload, entry):
     tools = payload.get('tools')
     limit = payload.get('max_tokens', payload.get('max_output_tokens', payload.get('max_completion_tokens')))
     record = {'entry': entry, 'protocol': model.get('protocol', 'openai'),
-              'host': urlsplit(model['base_url']).hostname, 'model': model['model'],
+              'host': urlsplit(model.get('base_url') or '').hostname, 'model': model.get('model'),
               'stream': bool(payload.get('stream')), 'max_tokens': limit if type(limit) is int else None,
               'thinking.type': kind(payload.get('thinking'), ('enabled', 'disabled', 'adaptive', 'low', 'medium', 'high')),
               'tool_choice': kind(payload.get('tool_choice'), ('auto', 'any', 'none', 'tool', 'function', 'required')),
