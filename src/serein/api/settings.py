@@ -1,6 +1,7 @@
 from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer, ValidationError
+from ..optional_integrations import codex_hook_enabled, codex_runner_enabled
 from ..deployment import read_settings, save_settings, TASKS, DEFAULT_FEATURES, DEFAULT_RESUME
 from typing import Annotated, Literal
 from datetime import date
@@ -49,7 +50,7 @@ class ModelConnection(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     base_url: str = Field(min_length=1, max_length=2000)
     api_key: str | None = Field(default=None, max_length=4000)
-    protocol: Literal['openai', 'anthropic'] = 'openai'
+    protocol: Literal['openai', 'anthropic', 'codex'] = 'openai'
     prompt_cache: Literal['', 'openai', 'anthropic', 'anthropic-explicit'] = ''
     prompt_cache_retention: Literal['', 'in-memory', '24h', '5m', '1h'] = ''
     anthropic_system_layout: Literal['legacy', 'host-data', 'late-system'] = 'legacy'
@@ -63,6 +64,8 @@ class ModelConnection(BaseModel):
 
     @model_validator(mode='after')
     def cache_options(self):
+        if self.protocol == 'codex' and (self.prompt_cache or self.prompt_cache_retention):
+            raise ValueError('Codex App Server manages its own conversation cache')
         if self.protocol == 'openai' and self.prompt_cache == 'anthropic-explicit':
             raise ValueError('Explicit Anthropic cache breakpoints require the Messages format')
         if self.protocol == 'anthropic' and self.prompt_cache == 'openai':
@@ -150,7 +153,7 @@ class ModelDiscoveryRequest(BaseModel):
     base_url: str = Field(min_length=1, max_length=2000)
     api_key: str | None = Field(default=None, max_length=4000, pattern=r'^[^\r\n]*$')
     clear_key: bool = False
-    protocol: Literal['openai', 'anthropic'] = 'openai'
+    protocol: Literal['openai', 'anthropic', 'codex'] = 'openai'
     _endpoint = field_validator('base_url')(api_base)
 
 
@@ -467,14 +470,21 @@ def routes(settings, auth):
                  'direct_pool_limit','passages_enabled','passage_min_chars',
                  'embedding_batch_size','embedding_concurrency','embedding_min_interval_ms','index_catch_up',
                  'cooldown_mode','cooldown_rounds','cooldown_hours')},
+                'optional_integrations': {'codex_runner': codex_runner_enabled(), 'codex_hook': codex_hook_enabled()},
                 'memory_ready': status['ready'], 'memory_status':status,
                 'index_status':index_status(settings.database)}
 
     @router.patch('/v1/settings')
     def save(body: SettingsPatch, response: Response):
+        changes = body.model_dump(exclude_none=True)
+        if not codex_runner_enabled():
+            effective = {**read_settings(settings.database), **changes}
+            if any(item.get('protocol') == 'codex' for section in ('models', 'upstreams')
+                   for item in effective[section]):
+                raise HTTPException(400, 'Codex upstreams require SEREIN_ENABLE_CODEX_RUNNER=1')
         if body.upstream and body.upstream.memory_enabled and not memory_ready(settings):
             raise HTTPException(409, 'Configure embedding, reranker and semantic routes before enabling memory')
-        save_settings(settings.database, body.model_dump(exclude_none=True))
+        save_settings(settings.database, changes)
         if not memory_ready(settings) and read_settings(settings.database)['upstream']['memory_enabled']:
             save_settings(settings.database, {'upstream': {'memory_enabled': False}})
         return read(response)
@@ -486,6 +496,8 @@ def routes(settings, auth):
             request = ModelDiscoveryRequest.model_validate(body).model_dump()
         except ValidationError:
             raise HTTPException(422, '请检查上游地址和密钥的填写格式。') from None
+        if request['protocol'] == 'codex' and not codex_runner_enabled():
+            raise HTTPException(400, 'Codex discovery requires SEREIN_ENABLE_CODEX_RUNNER=1')
         try:
             return await discover(settings, request)
         except ValueError as error:

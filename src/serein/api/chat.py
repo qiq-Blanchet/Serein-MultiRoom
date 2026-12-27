@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..deployment import read_settings, task_model, chat_models, client_model_id
 from ..chat_context import ClientContext
 from ..chat_trimming import trim_dialogue
+from ..optional_integrations import codex_runner_enabled
 from ..model_runtime import request_for, AnthropicStream, complete, UpstreamError, safe_upstream_http_error
 from ..model_runtime import anthropic_chat_defaults, ClaudeThinkingOptionsError
 from ..core.store import digest, encode, Conflict
@@ -231,11 +232,13 @@ def routes(settings, services, auth):
             model = task_model(settings.database, 'chat', requested=str(body.get('model') or ''))
             if not model:
                 raise HTTPException(503, 'Configure upstreams and models in Settings')
+            if model.get('protocol') == 'codex' and not codex_runner_enabled():
+                raise HTTPException(503, 'Codex upstreams require SEREIN_ENABLE_CODEX_RUNNER=1')
             return model
         model = chat_model() if responses or anthropic else None
         if anthropic and model.get('protocol') != 'anthropic':
             raise HTTPException(400, 'Select an Anthropic Messages upstream for this endpoint')
-        if responses and model.get('protocol') == 'anthropic':
+        if responses and model.get('protocol') != 'openai':
             raise HTTPException(400, 'Select an OpenAI-compatible upstream that supports /v1/responses')
         history_prefix = (body.get('previous_response_id') or '') if responses else ''
         archive_input = prepare_turn(window_id, incoming, history_prefix=history_prefix)
@@ -481,7 +484,11 @@ def routes(settings, services, auth):
             url, headers, payload = messages_wire(model, original_messages_request, body['messages'], context)
         else:
             url,headers,payload = request_for(model,body,window_id=window_id,**upstream_session)
-        client = httpx.AsyncClient(timeout=120,follow_redirects=False)
+        if model.get('protocol') == 'codex':
+            client = httpx.AsyncClient(timeout=httpx.Timeout(1830, connect=15, pool=15),
+                                       follow_redirects=False, trust_env=False)
+        else:
+            client = httpx.AsyncClient(timeout=120,follow_redirects=False)
         try:
             response = await client.send(client.build_request('POST',url,headers=headers,json=payload),stream=True)
             if not response.is_success:

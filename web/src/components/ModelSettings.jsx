@@ -343,7 +343,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
         {config&&<form ref={upstreamForm} onSubmit={saveCatalog}>
       <div className="settings-group__heading"><h3>上游与模型</h3></div>
       <p className="model-connection-help">按上游管理模型，密钥只保存在服务端。模型列表与各功能的模型选择会一起保存，自动摘要的其他设置单独保存。</p>
-      <UpstreamSettings settingsVersion={config.settings_version} modelIds={availableModels.map(m=>m.id)} assignments={config.assignments} upstreams={config.upstreams || []} onChange={changeUpstreams} onImported={importedCatalog} busy={busy} setBusy={setBusy} setStatus={setStatus} />
+      <UpstreamSettings codexRunnerEnabled={Boolean(config.optional_integrations?.codex_runner)} settingsVersion={config.settings_version} modelIds={availableModels.map(m=>m.id)} assignments={config.assignments} upstreams={config.upstreams || []} onChange={changeUpstreams} onImported={importedCatalog} busy={busy} setBusy={setBusy} setStatus={setStatus} />
           各功能使用的模型 · <button type="button" className="settings-link" aria-label="分配各功能使用的模型" onClick={onOpenAssignments}>分配</button>
           <div className="settings-actions"><button className="upstream-action" disabled={busy} type="submit" aria-label="保存上游与模型">{busy?"保存中":"保存"}</button></div>
         </form>}

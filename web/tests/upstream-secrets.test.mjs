@@ -66,10 +66,11 @@ test('per-model reasoning compatibility survives editing and save without affect
     const bundled=await build({stdin:{contents:`
       import React,{act,useState} from 'react';import {createRoot} from 'react-dom/client';
       import {UpstreamSettings} from './src/components/UpstreamSettings.jsx';
-      export {act};export let current;
+      export {act};export let current,setRunner;
       const initial=[{id:'s',name:'Synthetic',base_url:'https://synthetic.invalid',models:[
         {id:'a',upstream_model:'opaque-a'},{id:'b',upstream_model:'opaque-b',reasoning_content_compat:'off'}]}];
-      function Harness(){const [items,setItems]=useState(initial);current=items;return <UpstreamSettings upstreams={items} onChange={setItems} onImported={setItems}/>;}
+      function Harness(){const [items,setItems]=useState(initial);const [enabled,toggle]=useState(false);
+        current=items;setRunner=toggle;return <UpstreamSettings codexRunnerEnabled={enabled} upstreams={items} onChange={setItems} onImported={setItems}/>;}
       export function mount(){const r=createRoot(document.getElementById('root'));r.render(<Harness/>);return r;}
       `,resolveDir:fileURLToPath(new URL('..',import.meta.url)),loader:'jsx'},jsx:'automatic',bundle:true,platform:'node',format:'esm',write:false,define:{'process.env.NODE_ENV':'"development"'}});
     const path=join(directory,'bundle.mjs');await writeFile(path,bundled.outputFiles[0].text);
@@ -99,7 +100,26 @@ test('per-model reasoning compatibility survives editing and save without affect
     await app.act(async()=>{modes[0].value='adaptive';modes[0].dispatchEvent(new Event('change',{bubbles:true}));});
     assert.deepEqual(upstreamsForSave(app.current,null)[0].models.map(n=>n.reasoning_effort_conversion || 'off'),['adaptive','off']);
     assert.deepEqual(app.current[0].models.map(n=>n.reasoning_content_compat),['on','off']);
+    const runnerOption=()=>protocol.querySelector('option[value="codex"]');
+    assert.equal(runnerOption(),null);
+    await app.act(async()=>app.setRunner(true));
+    assert.equal(runnerOption().textContent,'Codex App Server Runner');
+    await app.act(async()=>{protocol.value='codex';protocol.dispatchEvent(new Event('change',{bubbles:true}));});
+    assert(document.body.textContent.includes('Runner Base URL'));
+    assert(document.body.textContent.includes('Runner Token'));
+    assert(controls().every(n=>n.disabled));
+    assert(cache.disabled);
+    assert([...document.querySelectorAll('label')].find(n=>n.textContent.startsWith('缓存时长')).querySelector('select').disabled);
+    const draft=app.current[0];
+    assert.equal(draft.prompt_cache,'');
+    assert.equal(draft.prompt_cache_retention,'');
+    assert.equal(draft.opencode_go_session,false);
+    assert.equal(draft.anthropic_system_layout,'legacy');
+    assert.equal(draft.anthropic_cache_tail_tokens,4000);
+    await app.act(async()=>app.setRunner(false));
+    assert(runnerOption().selected);
     await app.act(async()=>{protocol.value='openai';protocol.dispatchEvent(new Event('change',{bubbles:true}));});
+    assert.equal(runnerOption(),null);
     assert(controls().every(n=>!n.disabled));
     assert.deepEqual(controls().map(n=>n.value),['on','off']);
   } finally{

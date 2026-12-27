@@ -24,6 +24,9 @@ const web = await preview({ root: fileURLToPath(new URL('../', import.meta.url))
   preview: { host: '127.0.0.1', port: Number(process.env.SEREIN_PREVIEW_PORT || 4173), strictPort: true, allowedHosts: true } });
 const bearerPaths = new Set(['/v1/models', '/v1/chat/completions', '/v1/responses',
   '/api/hook/recall', '/v1/host/deliveries']);
+if (['1', 'true', 'yes', 'on'].includes((process.env.SEREIN_ENABLE_CODEX_HOOK || '').trim().toLowerCase())) {
+  bearerPaths.add('/v1/host/turns');
+}
 const messagesPaths = new Set(['/v1/messages', '/anthropic/v1/messages', '/anthropic/v1/models']);
 const hopHeaders = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 

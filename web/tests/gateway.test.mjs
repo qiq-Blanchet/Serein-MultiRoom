@@ -16,7 +16,8 @@ async function freePort() {
   const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port;
 }
 
-test('gateway separates web auth from API auth, saves settings and streams responses', {timeout:30000}, async()=>{
+for (const hookEnabled of [true,false])
+test(hookEnabled?'gateway forwards authenticated Codex Hook turns':'gateway separates web auth from API auth, saves settings and streams responses', {timeout:30000}, async()=>{
   const dir=mkdtempSync(join(tmpdir(),'serein-gateway-'));const salt='1234567890abcdef';
   const record=password=>JSON.stringify({username:'test',salt,hash:scryptSync(password,Buffer.from(salt,'hex'),32).toString('hex')});
   writeFileSync(join(dir,'auth.json'),record('password-one'));writeFileSync(join(dir,'token'),'synthetic-api-key');
@@ -100,6 +101,7 @@ test('gateway separates web auth from API auth, saves settings and streams respo
   const child=spawn(process.execPath,['server/gateway.mjs'],{cwd:new URL('../',import.meta.url),stdio:['ignore','pipe','pipe'],env:{...process.env,
     SEREIN_MEMORY_URL:`http://127.0.0.1:${core.address().port}`,SEREIN_MEMORY_TOKEN_FILE:join(dir,'token'),
     SEREIN_WEB_AUTH_FILE:join(dir,'auth.json'),SEREIN_GATEWAY_PORT:String(port),SEREIN_GATEWAY_BIND:'127.0.0.1',SEREIN_PREVIEW_PORT:String(preview),
+    SEREIN_ENABLE_CODEX_HOOK:hookEnabled?' YeS ':'0',SEREIN_ENABLE_CODEX_RUNNER:'0',
     SEREIN_PUBLIC_ORIGIN:'https://memory.example',
     SEREIN_LEGACY_SOURCE_HOST:dir}});
   let output='';child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>output+=d);
@@ -112,6 +114,13 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     }
     assert.ok(started,output);
     assert.equal((await fetch(base)).status,401);
+    const turn=await fetch(base+'/v1/host/turns',{method:'POST',headers:{Authorization:'Bearer synthetic-api-key','Content-Type':'application/json'},body:'{}'});
+    assert.equal(turn.status,hookEnabled?200:401);
+    assert.equal(requests.some(r=>r.path==='/v1/host/turns'&&r.method==='POST'&&r.auth==='Bearer synthetic-api-key'),hookEnabled);
+    if(hookEnabled){
+      assert.equal((await fetch(base+'/v1/host/turns',{method:'POST',headers:{Authorization:'Bearer wrong'}})).status,401);
+      return;
+    }
     assert.equal((await fetch(base+'/ready')).status,200);
     assert.equal((await fetch(base+'/live')).status,200);
     assert.deepEqual(requests.filter(r=>['/health','/live'].includes(r.path)).map(r=>r.path),['/health','/live']);

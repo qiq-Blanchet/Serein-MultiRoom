@@ -6,6 +6,8 @@ services:
     restart: unless-stopped
     environment:
       SEREIN_HTTP_TOKEN_FILE: /secrets/api-token
+      SEREIN_ENABLE_CODEX_RUNNER: ${SEREIN_ENABLE_CODEX_RUNNER:-0}
+      SEREIN_ENABLE_CODEX_HOOK: ${SEREIN_ENABLE_CODEX_HOOK:-0}
       SEREIN_MIGRATION_PATH_ROOT: /legacy/input
     volumes:
       - ./config.toml:/config/config.toml:ro
@@ -34,6 +36,7 @@ services:
         condition: service_healthy
     environment:
       SEREIN_MEMORY_URL: http://memory:8011
+      SEREIN_ENABLE_CODEX_HOOK: ${SEREIN_ENABLE_CODEX_HOOK:-0}
       SEREIN_MEMORY_TOKEN_FILE: /secrets/api-token
       SEREIN_WEB_AUTH_FILE: /secrets/web-auth.json
       SEREIN_INSTALL_ROOT: ${SEREIN_INSTALL_ROOT:-}

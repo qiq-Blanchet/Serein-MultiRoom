@@ -5,7 +5,7 @@ import {createUuid} from "../utils/createUuid.js";
 
 const goBaseUrl = "https://opencode.ai/inference/go/openai/v1";
 
-export function UpstreamSettings({upstreams,settingsVersion,modelIds=[],assignments={},onChange,onImported,busy,setBusy,setStatus}) {
+export function UpstreamSettings({upstreams,codexRunnerEnabled=false,settingsVersion,modelIds=[],assignments={},onChange,onImported,busy,setBusy,setStatus}) {
   const [template,setTemplate]=useState("");
   const edit=(id,patch)=>onChange(upstreams.map(item=>item.id===id?{...item,...patch}:item));
   const editModel=(upstream,index,patch)=>edit(upstream.id,{models:upstream.models.map((model,i)=>i===index?{...model,...patch}:model)});
@@ -28,14 +28,18 @@ export function UpstreamSettings({upstreams,settingsVersion,modelIds=[],assignme
     <div className="configured-models">{upstreams.map(upstream=><details className="configured-model" key={upstream.id}>
       <summary>{upstream.name || "新上游"}<small>{upstream.models.length} 个模型</small></summary>
       <label className="settings-field"><span>上游名称</span><input required value={upstream.name} onChange={event=>edit(upstream.id,{name:event.target.value})} /></label>
-      <label className="settings-field"><span>API Base URL</span><input required type="url" placeholder="https://api.example.com/v1" value={upstream.base_url} onChange={event=>edit(upstream.id,{base_url:event.target.value, ...(event.target.value.trim().replace(/\/$/, '') === goBaseUrl ? {} : {opencode_go_session:false})})} /></label>
-      <label className="settings-field"><span>API Key</span><input type="password" autoComplete="new-password" value={upstream.api_key || ""}
+      <label className="settings-field"><span>{upstream.protocol==="codex"?"Runner Base URL":"API Base URL"}</span><input required type="url" placeholder={upstream.protocol==="codex"?"http://codex-runner:4501/v1":"https://api.example.com/v1"} value={upstream.base_url} onChange={event=>edit(upstream.id,{base_url:event.target.value, ...(event.target.value.trim().replace(/\/$/, '') === goBaseUrl ? {} : {opencode_go_session:false})})} /></label>
+      <label className="settings-field"><span>{upstream.protocol==="codex"?"Runner Token":"API Key"}</span><input type="password" autoComplete="new-password" value={upstream.api_key || ""}
         data-upstream-api-key data-upstream-id={upstream.id}
         placeholder={upstream.api_key_configured?"地址不变时留空保留":"本地无认证上游可留空"}
         onChange={event=>edit(upstream.id,{api_key:event.target.value,...(event.target.value?{clear_key:false}:{})})} /></label>
       {(upstream.api_key_configured || upstream.api_key_env) && <label className="settings-toggle"><span>删除已保存的密钥</span><input type="checkbox" role="switch" checked={upstream.clear_key || false} onChange={event=>edit(upstream.id,{clear_key:event.target.checked})} /></label>}
       <label className="settings-field"><span>接口格式</span><select value={upstream.protocol} onChange={event=>edit(upstream.id,{protocol:event.target.value,opencode_go_session:false,prompt_cache:"",prompt_cache_retention:"",anthropic_system_layout:"legacy",anthropic_cache_tail_tokens:4000})}>
-        <option value="openai">OpenAI 兼容（Chat Completions / Responses / Embeddings / Rerank）</option><option value="anthropic">Anthropic Messages</option></select></label>
+        <option value="openai">OpenAI 兼容（Chat Completions / Responses / Embeddings / Rerank）</option><option value="anthropic">Anthropic Messages</option>
+        {(codexRunnerEnabled || upstream.protocol==="codex") && <option value="codex">Codex App Server Runner</option>}</select></label>
+      {upstream.protocol==="codex" && <p className="model-connection-help">{codexRunnerEnabled
+        ? "请使用独立 Runner 的访问令牌，Codex 登录凭据保留在 Runner 环境中。"
+        : "Runner 已关闭。请启用 SEREIN_ENABLE_CODEX_RUNNER=1，或移除此上游、切换接口格式后再保存。"}</p>}
       {upstream.protocol === "openai" && upstream.base_url?.trim().replace(/\/$/, '') === goBaseUrl &&
         <label className="settings-toggle"><span>发送 OpenCode Go 会话标识
           <small>使用客户端提供的稳定会话 ID。客户端未提供时，Serein 无法替 Go 区分会话。</small></span>
@@ -44,9 +48,9 @@ export function UpstreamSettings({upstreams,settingsVersion,modelIds=[],assignme
         </label>}
       <details><summary>缓存与连接选项</summary>
         <label className="settings-field"><span>密钥环境变量（可选）</span><input value={upstream.api_key_env || ""} onChange={event=>edit(upstream.id,{api_key_env:event.target.value})} /></label>
-        <label className="settings-field"><span>提示缓存</span><select value={upstream.prompt_cache || ""} onChange={event=>edit(upstream.id,{prompt_cache:event.target.value,prompt_cache_retention:""})}>
+        <label className="settings-field"><span>提示缓存</span><select disabled={upstream.protocol==="codex"} value={upstream.prompt_cache || ""} onChange={event=>edit(upstream.id,{prompt_cache:event.target.value,prompt_cache_retention:""})}>
           <option value="">跟随服务商默认值</option>{upstream.protocol==="openai" && <option value="openai">Prompt cache key</option>}<option value="anthropic">Anthropic 自动缓存</option>{upstream.protocol==="anthropic" && <option value="anthropic-explicit">Anthropic 明确断点</option>}</select></label>
-        <label className="settings-field"><span>缓存时长</span><select value={upstream.prompt_cache_retention || ""} onChange={event=>edit(upstream.id,{prompt_cache_retention:event.target.value})}>
+        <label className="settings-field"><span>缓存时长</span><select disabled={upstream.protocol==="codex"} value={upstream.prompt_cache_retention || ""} onChange={event=>edit(upstream.id,{prompt_cache_retention:event.target.value})}>
           <option value="">默认</option>{upstream.prompt_cache==="openai"?<><option value="in-memory">in-memory</option><option value="24h">24 小时</option></>:upstream.prompt_cache?<><option value="5m">5 分钟</option><option value="1h">1 小时</option></>:null}</select></label>
         {upstream.protocol==="anthropic" && <>
           <label className="settings-field"><span>系统消息转换策略</span><select value={upstream.anthropic_system_layout || "legacy"} onChange={event=>edit(upstream.id,{anthropic_system_layout:event.target.value})}>

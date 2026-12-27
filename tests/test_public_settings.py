@@ -25,6 +25,44 @@ def configure(client, **upstream):
                    'assignments':{'chat':'model-a','writer':'model-a'},'upstream':{'writer_enabled':True,**upstream}})
 
 
+@pytest.mark.parametrize('runner,hook', [(False, False), (True, False), (False, True)])
+def test_optional_integrations_are_read_only(deployment, monkeypatch, runner, hook):
+    _, client = deployment
+    monkeypatch.setenv('SEREIN_ENABLE_CODEX_RUNNER', 'YES' if runner else '0')
+    monkeypatch.setenv('SEREIN_ENABLE_CODEX_HOOK', 'On' if hook else 'false')
+    flags = client.get('/v1/settings').json()['optional_integrations']
+    assert flags == {'codex_runner': runner, 'codex_hook': hook}
+    assert client.patch('/v1/settings', json={'optional_integrations': flags}).status_code == 422
+
+
+def test_disabled_codex_can_be_read_and_removed(deployment, monkeypatch):
+    import asyncio
+    from serein.model_runtime import complete
+    settings, client = deployment
+    base = {'protocol': 'codex', 'base_url': 'https://runner.invalid/v1'}
+    patch = {'upstreams': [{**base, 'id': 'local', 'name': 'Local', 'models': ['runner-model']}]}
+    monkeypatch.setenv('SEREIN_ENABLE_CODEX_RUNNER', 'true')
+    client.patch('/v1/settings', json=patch).raise_for_status()
+    assert client.post('/v1/responses', json={'model': 'runner-model', 'input': 'Hello'}).status_code == 400
+    monkeypatch.delenv('SEREIN_ENABLE_CODEX_RUNNER')
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: pytest.fail('Runner is disabled'))
+    assert read_settings(settings.database)['upstreams'][0]['protocol'] == 'codex'
+    assert client.get('/v1/settings').json()['upstreams'][0]['protocol'] == 'codex'
+    assert client.patch('/v1/settings', json={'features': {'current_time': True}}).status_code == 400
+    discovery = client.post('/v1/settings/models/discover', json={**base, 'upstream_id': 'local'})
+    assert discovery.status_code == 400
+    for stream in (False, True):
+        response = client.post('/v1/chat/completions', json={'model': 'runner-model', 'stream': stream,
+            'messages': [{'role': 'user', 'content': 'Hello'}]})
+        assert response.status_code == 503, response.text
+    with pytest.raises(RuntimeError, match='SEREIN_ENABLE_CODEX_RUNNER=1'):
+        asyncio.run(complete(base, {}))
+    client.patch('/v1/settings', json={'upstreams': []}).raise_for_status()
+    rejected = client.patch('/v1/settings', json=patch)
+    assert rejected.status_code == 400 and 'SEREIN_ENABLE_CODEX_RUNNER=1' in rejected.text
+    assert not read_settings(settings.database)['upstreams']
+
+
 def test_current_time_defaults_and_timezone_validation(deployment):
     settings,client=deployment
     initial=client.get('/v1/settings').json()
@@ -701,6 +739,16 @@ def test_native_task_options_and_cache_validation(deployment):
     assert deepseek_anthropic['reasoning']=={'effort':'none'}
     with pytest.raises(ValueError):ModelEntry(**model,prompt_cache='openai')
     with pytest.raises(ValueError):ModelEntry(**model,prompt_cache='anthropic',prompt_cache_retention='24h')
+    codex = ModelEntry(id='codex', label='Codex', model='synthetic-codex',
+        base_url='http://127.0.0.1:4501/v1', protocol='codex')
+    assert codex.protocol == 'codex'
+    with pytest.raises(ValueError, match='manages its own conversation cache'):
+        ModelEntry(**{**codex.model_dump(), 'prompt_cache':'openai'})
+    url, headers, body = request_for(codex.model_dump(),
+        {'messages':[{'role':'user','content':'hello'}]}, window_id='work-window')
+    assert url == 'http://127.0.0.1:4501/v1/chat/completions'
+    assert headers['X-Serein-Window-ID'] == 'work-window'
+    assert body['model'] == 'synthetic-codex' and 'prompt_cache_key' not in body
 
 
 def test_deepseek_tool_requests_fill_only_missing_reasoning_content_without_mutating_input():

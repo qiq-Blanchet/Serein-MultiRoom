@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 import httpx
 from .chat_context import ClientContext
 from .deployment import read_settings, structured_task_model, task_model
+from .optional_integrations import codex_runner_enabled
 from .timeout_diagnostics import annotate_timeout
 
 
@@ -280,6 +281,11 @@ def request_for(model, payload, *, window_id='', go_session_id=None, responses=F
         if model.get('anthropic_beta'):
             headers['anthropic-beta'] = model['anthropic_beta']
         return model['base_url'] + '/messages', headers, converted
+    if model.get('protocol') == 'codex':
+        headers = {'Authorization': 'Bearer ' + model['api_key']} if model.get('api_key') else {}
+        if window_id:
+            headers['X-Serein-Window-ID'] = window_id
+        return model['base_url'] + '/chat/completions', headers, payload
     if model.get('prompt_cache') == 'openai' and window_id:
         payload.setdefault('prompt_cache_key', window_id)
         if model.get('prompt_cache_retention'):
@@ -348,12 +354,15 @@ def normalize_response(model, result):
 
 
 async def complete(model, payload, *, window_id='', go_session_id=None, responses=False, map_reasoning_effort=False):
+    codex = model.get('protocol') == 'codex'
+    if codex and not codex_runner_enabled():
+        raise RuntimeError('Codex upstreams require SEREIN_ENABLE_CODEX_RUNNER=1')
     url, headers, body = request_for(model, {**payload, 'stream':False}, window_id=window_id,
                                      go_session_id=go_session_id, responses=responses, map_reasoning_effort=map_reasoning_effort)
-    timeout=httpx.Timeout(model.get('request_timeout_seconds',120),connect=15,pool=15)
+    timeout=httpx.Timeout(model.get('request_timeout_seconds', 1830 if codex else 120),connect=15,pool=15)
     started=monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=not codex) as client:
             response = await client.post(url, headers=headers, json=body)
             if not response.is_success:
                 raise UpstreamError(response)
