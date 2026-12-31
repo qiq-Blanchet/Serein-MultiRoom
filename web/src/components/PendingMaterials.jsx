@@ -145,7 +145,11 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     if(skip){setPreview(null);setSkipFeedback({id:item.id,message:'正在读取跳过预览…'});}
     else setSkipFeedback(null);
     try{
-      setPreview({...await call('recovery-preview',{batch_id:item.batch_id,...(skip?{action:'skip'}:{max_input_chars:Number(limit)})}),pending_id:item.id,action});
+      const result=await call('recovery-preview',{batch_id:item.batch_id,...(skip?{action:'skip'}:{max_input_chars:Number(limit)})});
+      const deferred=item.deferred_skip??(item.batch_status==='done'&&Boolean(item.resume_requires_replan));
+      if(skip&&(deferred!==Boolean(result.deferred_revision)||!deferred&&!result.skip_revision))
+        throw new Error('待办状态已变化，请刷新后重新核对。');
+      setPreview({...result,pending_id:item.id,action});
       setSkipFeedback(null);
     }catch(e){
       if(skip)setSkipFeedback({id:item.id,message:'无法读取跳过预览：'+e.message});
@@ -159,7 +163,8 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
     try{
       const result=await call(skip?'skip-batch':'rebatch',{batch_id:preview.batch_id,
         confirm:skip?'SKIP_PIPELINE_BATCH':'REBATCH_PIPELINE_BATCH',
-        ...(skip?{skip_revision:preview.skip_revision}:{max_input_chars:preview.max_input_chars})});
+        ...(!skip?{max_input_chars:preview.max_input_chars}:preview.deferred_revision
+          ?{deferred_revision:preview.deferred_revision}:{skip_revision:preview.skip_revision})});
       if(result.status!==(skip?'skipped_batch':'rebatched'))throw new Error('整理正在运行，请稍后再试。');
       setPreview(null);
       const message=skip?(result.already_processed>0
@@ -170,7 +175,12 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
         setSkipFeedback(null);
         setItems(current=>settledItems({pending_materials:current}));
         // The skip itself succeeded; a later refresh failure must not undo it.
-        try{await continueWork(message);}
+        try{
+          if(preview.deferred_revision){
+            setDetail(null);setNotice(message);
+            const status=accept(await call('status'));onChange?.(status);
+          }else await continueWork(message);
+        }
         catch(e){setNotice(message+' 待办状态暂未刷新：'+e.message);}
       }else await continueWork(message);
     }catch(e){
@@ -229,7 +239,7 @@ export function PendingMaterials({work,onChange,onStatus,id}) {
       <p className="pending-material__meta">“查看”可读原话与最后输出，核对全部已处理后可单独结清。“继续”保留成功步骤。重新归线或切分会生成新方案，重新调用模型可能产生费用。</p>
       {skipFeedback?.id===item.id&&<p role="status">{skipFeedback.message}</p>}
       {preview?.pending_id===item.id&&<div className="pending-recovery" role="region" ref={preview.action==='skip'?skipConfirmation:undefined} tabIndex={preview.action==='skip'?-1:undefined} aria-label={preview.action==='skip'?'确认跳过这批材料':'拆分预览'}>
-        {preview.action==='skip'?<><h5>仅跳过这批材料的 Event 整理？</h5><p>共 {preview.originals} 条原话、{preview.original_chars?.toLocaleString()} 字符。{preview.already_processed>0?`其中 ${preview.already_processed} 条已处理，保留已有结算；仅剩余 ${preview.skipped_originals} 条标记为手动跳过。`:'将标记为手动跳过。'}原话和已有 Event 保留；这批原话不会再自动生成 Event。</p></>:<>
+        {preview.action==='skip'?<><h5>仅跳过这批材料的 Event 整理？</h5><p>共 {preview.originals} 条原话、{preview.original_chars?.toLocaleString()} 字符。{preview.already_processed>0?`其中 ${preview.already_processed} 条已处理，保留已有结算；仅剩余 ${preview.skipped_originals} 条标记为手动跳过。`:'将标记为手动跳过。'}原话和已有 Event 保留；这批原话不会再自动生成 Event。{preview.deferred_revision&&'确认后无法撤销，不会调用模型。'}</p></>:<>
           <label className="settings-field"><span>每批原话字符上限</span><input type="number" min="2000" max="100000" value={limit} onChange={event=>setLimit(event.target.value)}/></label>
           <button type="button" disabled={recoveryDisabled} onClick={()=>previewRecovery(item)} aria-label="更新拆分预览" title="更新拆分预览">预览</button><p>保留完整问答，拆成 {preview.batches} 批；其中 {preview.oversized_batches} 批仍超出目标。</p>
           {preview.batch_chars&&<p>各批原话字符数：{preview.batch_chars.map(value=>value.toLocaleString()).join('、')}。</p>}

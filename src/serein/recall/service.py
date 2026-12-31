@@ -10,6 +10,44 @@ from .query import Query
 from . import admission, arc, event, scene
 
 
+def _rerank_lookup(reranker, query, hits, budget, result):
+    """Order a bounded prefix. Never use automatic thresholds or send archived prose."""
+    import math
+    from .reranker_input import memory_document
+
+    positions, documents = [], []
+    for i, hit in enumerate(hits[:budget]):
+        obj = hit['object']
+        if not obj['surface_state']['can_surface']:
+            continue
+        doc = obj['document']
+        passages = []
+        if passage := hit.get('passage'):
+            start, end = passage['start_offset'], passage['end_offset']
+            passages.append({**passage, 'text': doc['body_md'][start:end]})
+        positions.append(i)
+        documents.append({'ref': f"{hit['kind']}:{hit['id']}", 'title': doc['title'], 'body': '',
+                          'rerank_text': memory_document(doc, passages)})
+    if len(documents) < 2:
+        return
+    try:
+        scores = reranker(query, documents)
+        ranked = []
+        for i, document in zip(positions, documents):
+            score = scores[document['ref']]
+            if type(score) not in (float, int) or not math.isfinite(score) or not 0 <= score <= 1:
+                raise ValueError('Invalid lookup score')
+            ranked.append({**hits[i], 'rerank_score': score})
+    except (ValueError, KeyError, TypeError, OverflowError, TimeoutError) as error:
+        from ..adapters.reranker import RerankerProviderError
+        result['lookup_rerank_error'] = (error.code if isinstance(error, RerankerProviderError)
+                                         else 'provider_score_unavailable')
+        return
+    ranked.sort(key=lambda hit: -hit['rerank_score'])
+    for i, hit in zip(positions, ranked):
+        hits[i] = hit
+
+
 class Recall:
     def __init__(self, settings, *, reranker=None):
         self.settings = settings
@@ -38,10 +76,10 @@ class Recall:
             raise ValueError("Invalid recall method or limit")
         from .lifecycle import reconcile_deleted
         reconcile_deleted(self.settings)
-        if surface_only and (mode != "lookup" or method != "lexical"):
-            raise ValueError("surface_only is reserved for lexical lookup")
+        if surface_only and (mode != "lookup" or user_utterance):
+            raise ValueError("surface_only is reserved for manual lookup")
         query = Query(text, topic, intent, mode, tuple(exclude_ids), tuple(delivered_ids), user_utterance)
-        # Manual fallback relaxes evidence admission, never visibility. Discovery
+        # Manual search relaxes evidence admission, never visibility. Discovery
         # and final reads retain the same lifecycle/access surface restrictions.
         discovery_query = replace(query, mode="surface") if surface_only else query
         visibility_mode = "surface" if surface_only else mode
@@ -72,13 +110,15 @@ class Recall:
                     embedded=client.query(text,client=transport)
             options = {"query_embedding": embedded, "min_cosine": min_cosine}
         gate, decision = None, None
-        if method == "semantic" and mode == "surface" and intent == "direct" and self.policy.routing_file:
-            from .routing import route_query
-            from .surface_gate import load_gate
+        routed = method == "semantic" and intent == "direct" and self.policy.routing_file
+        if routed and (mode == "surface" or surface_only):
             from ..compat.publication import recall_policy_data
             published,domains=recall_policy_data(self.settings)
             if domains is not None:
                 self.policy=replace(self.policy,domains={**self.policy.domains,**domains})
+        if routed and mode == "surface":
+            from .routing import route_query
+            from .surface_gate import load_gate
             decision = route_query(self.policy.routing_file, options["query_embedding"],data=published)
             from ..deployment import identity
             names = identity(self.settings.database)
@@ -147,23 +187,36 @@ class Recall:
                 result["candidates"].append({"id": hit["id"], "kind": hit["kind"], "disposition": disposition,
                                              "reason": reason, "retrieval_method": hit["method"],
                                              **({'entity_handles':hit['entity_handles']} if hit.get('entity_handles') else {})})
-        # Interleave ranked lanes; never sort Event scores against Scene scores.
+        # Interleave before any optional scoring on a common scale.
         merged = []
         for position in range(max(map(len, admitted.values()), default=0)):
             for kind in ("event", "scene"):
                 if position < len(admitted[kind]):
                     merged.append(admitted[kind][position])
+        if not merged and surface_only and method == "lexical" and intent == "direct":
+            from .manual import chinese_matches
+            merged = chinese_matches(self.settings, query, self.policy, rejected, limit)
+            if merged:
+                result["lexical_match"] = merged[0]["method"]
+        if (self.policy.rerank_lookup and mode == "lookup" and method == "semantic"
+                and intent == "direct" and self.reranker and len(merged) > 1):
+            _rerank_lookup(self.reranker, text, merged, self.policy.direct_pool_limit, result)
         ordered = arc.order_materials(merged, intent)
         if intent in {"latest", "progress", "timeline"}:
             rejected["not_selected_by_date"] += len(merged) - len(ordered)
         maximum = min(limit, self.policy.max_cards) if mode == "surface" else limit
         chosen = ordered[:maximum]
         with Reader(self.settings.database) as reader:
+            duplicates = event.duplicate_events(reader, (hit['object']['document'] for hit in chosen),
+                                                query.delivered_ids) if mode == 'surface' else set()
             for hit in chosen:
                 # Germany suppresses delivered winners without filling their
                 # slots with less relevant lower-ranked candidates.
                 if mode=='surface' and f"{hit['kind']}:{hit['id']}" in query.delivered_ids:
                     rejected['already_delivered'] += 1
+                    continue
+                if hit['id'] in duplicates:
+                    rejected['duplicate_event'] += 1
                     continue
                 # Materialization always uses current canonical access state.
                 obj = reader.read(hit["id"], with_evidence=with_evidence)
@@ -176,13 +229,14 @@ class Recall:
                 hit["object"] = obj
                 pools[hit["kind"]]["items"].append(hit)
                 result["selected_refs"].append(f"{hit['kind']}:{hit['id']}")
-            result["related_candidates"] = scene.related_candidates(reader, [hit['id'] for pool in pools.values() for hit in pool['items']], query, self.policy)
+            related = scene.related_candidates(reader, [hit['id'] for pool in pools.values() for hit in pool['items']], query, self.policy)
             by_ref = {f"{hit['kind']}:{hit['id']}": hit for pool in pools.values() for hit in pool['items']}
             scope = result.get('surface_reranker_gate', {}).get('entity_scope', {})
             scope_key = (scope.get('scope_anchor') or {}).get('arc_key', '')
             # Fallback never expands into an Arc menu with broader lookup visibility.
             result.update(render([by_ref[ref] for ref in result['selected_refs']], reader=None if surface_only else reader, scope_arc_key=scope_key,
-                                 body_char_limit=body_char_limit,delivered_menu_keys=delivered_menu_keys))
+                                 body_char_limit=body_char_limit,delivered_menu_keys=delivered_menu_keys,
+                                 related_candidates=related))
         for pool in pools.values():
             pool["status"] = "matched" if pool["items"] else "no_match"
         return {**result, "pools": pools, "suppressed": dict(rejected),

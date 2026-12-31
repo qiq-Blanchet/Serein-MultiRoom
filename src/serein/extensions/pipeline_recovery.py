@@ -3,6 +3,7 @@
 No model calls are made here. Rebuilding an unverifiable plan is a separate,
 explicitly confirmed operation; originals, old jobs and published Events survive.
 """
+from bisect import bisect_left, bisect_right
 from copy import deepcopy
 import json
 import re
@@ -12,6 +13,7 @@ from ..core.store import Store, Conflict, digest, encode, now
 from ..deployment import read_from_store
 from . import pipeline_tracks as tracks
 
+RANGE_ERROR = 'recorded route history cannot prove the frozen input range'
 MAX_HISTORY_BATCHES = 64
 MAX_HISTORY_JOBS = 256
 SOURCE_STATES = ('routed', 'done', 'superseded_input_budget', 'waiting_materials')
@@ -31,6 +33,9 @@ def initialize(conn):
             raw_id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL, route_json TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS pipeline_route_provenance_batch ON pipeline_route_provenance(batch_id);
         CREATE INDEX IF NOT EXISTS pipeline_batches_scope_status ON pipeline_batches(scope,status);
+        CREATE INDEX IF NOT EXISTS pipeline_router_frame_end ON pipeline_jobs(
+            batch_id, json_extract(request_json,'$.routing_frame.source_message_ids[#-1]'))
+            WHERE role GLOB 'track_router:*' AND json_valid(request_json);
     ''')
 
 
@@ -83,21 +88,20 @@ def history_reset_cutoff(store, scope, before_id):
     return 0
 
 
-def _frames(database, batch):
+def _frames(database, batch, *, require_complete=False):
     """Replay accepted jobs against THEIR inputs/ordinals, without invoking job()."""
     from . import pipeline as p
     original = json.loads(batch['input_json'])
     legacy_compacted = (batch['status'] == 'done' and original.get('task_snapshot_compacted') is True
         and all(key not in original for key in ('tracks', 'recent', 'next_track_ordinal', 'input_policy')))
-    jobs = p.router_jobs(database, batch)
-    if len(jobs) > MAX_HISTORY_JOBS:
-        raise p.RoutingRecoveryError('route history exceeds bounded job recovery limit')
+    jobs = p.router_jobs(database, batch, limit=MAX_HISTORY_JOBS)
+    requests = [json.loads(row.pop('request_json')) for row in jobs]
     # The runtime revision protects unfinished execution. Published Router
     # receipts with a complete seed and per-request proofs can instead be
     # checked below against their own inputs, even after downstream code changes.
     published_replay = (batch['status'] in SOURCE_STATES
         and all(key in original for key in ('tracks', 'recent', 'next_track_ordinal', 'input_policy'))
-        and bool(jobs) and all('routing_frame' in json.loads(row['request_json']) for row in jobs))
+        and bool(jobs) and all('routing_frame' in request for request in requests))
     current_revision = p.runtime_revision()
     if (original.get('contract') != p.CONTRACT
             or (original.get('runtime_revision') != current_revision
@@ -111,6 +115,11 @@ def _frames(database, batch):
             f"scope={original.get('scope')!r}; expected_scope={batch['scope']!r}")
     if not _same_scope(original, original.get('routing_messages', [])):
         raise p.RoutingRecoveryError('route producer messages do not belong to its frozen scope')
+    if require_complete:
+        ids = [m['id'] for m in original['routing_messages']]
+        if (not published_replay or any(a >= b for a, b in zip(ids, ids[1:]))
+                or (original['recent'] and not _same_scope(original, original['recent']))):
+            raise p.RoutingRecoveryError('incomplete or unordered daytime Router proof')
     if not jobs:
         result = original.get('routing_result')
         if result is None:
@@ -129,11 +138,15 @@ def _frames(database, batch):
     cursor = 0
     state=list(original.get('tracks',[]));ordinal=original.get('next_track_ordinal',1)
     prior=list(original.get('recent',[]))
-    for row in jobs:
-        request = json.loads(row['request_json'])
+    boundaries = p._router_boundaries(original['routing_messages'])
+    for row, request in zip(jobs, requests):
         if request.get('batch_id') != batch['id']:
             raise p.RoutingRecoveryError('Router job belongs to another producer batch')
-        messages = p._router_prefix(original, request, cursor)
+        messages = p._router_prefix(original, request, cursor, boundaries)
+        if require_complete:
+            sources = {str(m['id']): m for m in messages}
+            if not row['output_json'] or set(request['routing_frame']['source_hashes']) != sources.keys():
+                raise p.RoutingRecoveryError('incomplete daytime Router frame')
         if legacy_compacted:
             if 'routing_frame' not in request:
                 raise p.RoutingRecoveryError('compacted Router request has no frozen frame proof')
@@ -166,11 +179,22 @@ def _frames(database, batch):
         if 'routing_frame' in request:
             with Store(database,read_only=True) as store:
                 tracks.assert_before(store,request['active_tracks'],messages[0]['id'],routed_ids=replayed_ids)
-        with Store(database,read_only=True) as store:
-            for key,value in request.get('routing_frame',{}).get('source_hashes',{}).items():
-                raw=store.conn.execute('SELECT event_hash FROM raw_events WHERE id=?',(int(key),)).fetchone()
-                if raw is None or raw[0]!=value:
-                    raise p.RoutingRecoveryError('frozen Router source hash changed: '+str(key))
+                hashes = request['routing_frame'].get('source_hashes', {})
+                if not isinstance(hashes, dict):
+                    raise p.RoutingRecoveryError('invalid frozen Router source hashes')
+                keys = list(hashes)
+                columns = '*' if require_complete else 'id,event_hash'
+                for offset in range(0, len(keys), 400):
+                    chunk = keys[offset:offset+400]
+                    marks = ','.join('?' for _ in chunk)
+                    rows = store.conn.execute('SELECT '+columns+' FROM raw_events WHERE id IN ('+marks+')',
+                                              [int(key) for key in chunk])
+                    originals = {r['id']: r for r in rows}
+                    for key in chunk:
+                        raw = originals.get(int(key))
+                        if (raw is None or raw['event_hash'] != hashes[key] or
+                                (require_complete and _message_key(p.message(raw)) != _message_key(sources[key]))):
+                            raise p.RoutingRecoveryError('frozen Router source hash changed: '+str(key))
         cursor += len(messages)
         if row['output_json'] is None:
             break  # An unfinished suffix is never rerun by recovery.
@@ -188,6 +212,14 @@ def _frames(database, batch):
         frames.append({'batch_id': batch['id'], 'job_id': row['id'], 'messages': messages,
                        'assignments': assignments, 'tracks': [c for c in cards if c['track_id'] in used],
                        'next_track_ordinal': ordinal})
+    if require_complete:
+        if cursor != len(original['routing_messages']):
+            raise p.RoutingRecoveryError('incomplete daytime Router history')
+        if 'routing_result' in original:
+            receipt = p.validate_routing_result(original, original['routing_result'])
+            if (receipt['next_track_ordinal'] != ordinal or
+                    receipt['assignments'] != [a for frame in frames for a in frame['assignments']]):
+                raise p.RoutingRecoveryError('daytime Router jobs disagree with the published receipt')
     return frames
 
 
@@ -203,6 +235,7 @@ def recover_cached_routes(database, data, assignments):
     expected = {m['id']: m for m in data['routing_messages']}
     wanted = {a['source_message_id']: a for a in assignments}
     upper = max(expected)
+    positions = {key: i for i, key in enumerate(expected)}
     if not _same_scope(data, list(expected.values())):
         raise p.RoutingRecoveryError('frozen messages do not belong to their declared scope')
     linked = {}
@@ -222,6 +255,8 @@ def recover_cached_routes(database, data, assignments):
             unlinked = [key for key in chunk if key not in linked]
             if not unlinked:
                 continue
+            if data.get('aligned_route_end'):
+                raise p.RoutingRecoveryError('aligned settlement lost its recorded route proof')
             marks = ','.join('?' for _ in unlinked)
             rows = store.conn.execute(
                 "SELECT b.* FROM pipeline_batches b WHERE b.scope=? "
@@ -239,9 +274,10 @@ def recover_cached_routes(database, data, assignments):
     if len(candidates) > MAX_HISTORY_BATCHES:
         raise p.RoutingRecoveryError('route history exceeds bounded producer recovery limit')
     possibilities = {key: {} for key in expected}
+    signatures = {}
     for batch in candidates.values():
         try:
-            frames = _frames(database, batch)
+            frames = _frames(database, batch, require_complete=bool(data.get('aligned_route_end')))
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
             if batch['id'] in linked.values():
                 raise p.RoutingRecoveryError('cannot verify recorded route producer: '+str(error)) from error
@@ -252,27 +288,27 @@ def recover_cached_routes(database, data, assignments):
             if max(m['id'] for m in frame['messages']) > upper:
                 continue
             source_messages = {m['id']: m for m in frame['messages']}
-            overlap = expected.keys() & source_messages.keys()
+            overlap = [key for key in source_messages if key in expected]
+            if not overlap or any(positions[a] >= positions[b] for a, b in zip(overlap, overlap[1:])):
+                continue
             actual = {a['source_message_id']: a for a in frame['assignments']}
-            if ([key for key in expected if key in overlap] !=
-                    [key for key in source_messages if key in overlap]):
+            if any(_message_key(expected[key]) != _message_key(source_messages[key])
+                   or actual.get(key) != wanted[key] for key in overlap):
                 continue
-            if not overlap or any(_message_key(expected[key]) != _message_key(source_messages[key])
-                                  or actual.get(key) != wanted[key] for key in overlap):
-                continue
-            # The identity of both endpoints of a bridge is part of actual.
+            # Compare the entire frame (including both bridge endpoints) once.
+            signature = encode({'messages': [_message_key(m) for m in frame['messages']],
+                                'assignments': frame['assignments'], 'tracks': frame['tracks'],
+                                'next_track_ordinal': frame['next_track_ordinal']})
+            # Identical legacy candidates also compare their full strings only once.
+            signature_id = signatures.setdefault(signature, len(signatures))
             for key in overlap:
-                if key in linked and linked[key] != batch['id']:
-                    continue
-                signature = encode({'messages': [_message_key(m) for m in frame['messages']],
-                                    'assignments': frame['assignments'], 'tracks': frame['tracks'],
-                                    'next_track_ordinal': frame['next_track_ordinal']})
-                possibilities[key][signature] = frame
+                if key not in linked or linked[key] == batch['id']:
+                    possibilities[key][signature_id] = frame
     if any(len(values) > 1 for values in possibilities.values()):
         raise p.RoutingRecoveryError('ambiguous historical routes; explicit plan rebuild required')
     if any(not values for values in possibilities.values()):
         if linked:
-            raise p.RoutingRecoveryError('recorded route history cannot prove the frozen input range')
+            raise p.RoutingRecoveryError(RANGE_ERROR)
         return None
     selected = {}
     for values in possibilities.values():
@@ -291,6 +327,183 @@ def recover_cached_routes(database, data, assignments):
                                          for f in selected.values()]}
     p.validate_routing_result(data, result)
     return result
+
+
+_NEXT_FRAME = """
+    SELECT json_extract(request_json,'$.routing_frame.source_message_ids[0]')
+    FROM pipeline_jobs
+    WHERE batch_id=(SELECT batch_id FROM pipeline_route_provenance WHERE raw_id=?)
+      AND role GLOB 'track_router:*' AND json_valid(request_json)
+      AND json_extract(request_json,'$.routing_frame.source_message_ids[#-1]') > ?
+    ORDER BY json_extract(request_json,'$.routing_frame.source_message_ids[#-1]') LIMIT 1"""
+
+
+def _crosses_frame(conn, ids):
+    """Hint only. A provable crossing must include the final ID in its own producer."""
+    upper = ids[-1]
+    row = conn.execute(_NEXT_FRAME, (upper, upper)).fetchone()
+    return row is not None and type(row[0]) is int and row[0] <= upper
+
+
+def _any_crossing_job(conn, ids):
+    """A cache miss must still guard against damaged, out-of-order or missing links."""
+    return conn.execute("""
+        SELECT 1 FROM pipeline_jobs j
+        WHERE j.batch_id IN (SELECT batch_id FROM pipeline_route_provenance
+            WHERE raw_id IN (SELECT value FROM json_each(?)))
+          AND j.role LIKE 'track_router:%' AND json_valid(j.request_json)
+          AND json_extract(j.request_json,'$.routing_frame.source_message_ids[0]') <= ?
+          AND json_extract(j.request_json,'$.routing_frame.source_message_ids[#-1]') > ?
+        LIMIT 1""", (encode(ids), ids[-1], ids[-1])).fetchone() is not None
+
+
+def aligned_prefix(store, data, policy, verified=None):
+    """Shorten a proposed settlement only when the entire offset is proved.
+
+    Inspect the crossing job to establish the seam, never to take its card.
+    The shorter plan still goes through ordinary bounded cache recovery.
+    """
+    from . import pipeline as p
+    messages = data['routing_messages']
+    ids = [m['id'] for m in messages]
+    if not ids or any(a >= b for a, b in zip(ids, ids[1:])) or not _crosses_frame(store.conn, ids):
+        return None
+    rows = store.conn.execute("""
+        SELECT v.*,r.route_json AS cached FROM pipeline_route_provenance v
+        LEFT JOIN pipeline_routes r ON r.raw_id=v.raw_id
+        WHERE v.raw_id IN (SELECT value FROM json_each(?)) ORDER BY v.raw_id""", (encode(ids),)).fetchall()
+    if len(rows) != len(ids) or any(r['cached'] not in (None, r['route_json']) for r in rows):
+        return None
+    producers = {r['batch_id'] for r in rows}
+    if len(producers) > MAX_HISTORY_BATCHES:
+        return None
+    expected = {m['id']: (r['batch_id'], _message_key(m), r['route_json']) for m, r in zip(messages, rows)}
+    ends = {}
+    head = rows[0]['batch_id']
+    head_frames = None
+    for key in producers:
+        producer = store.conn.execute("SELECT * FROM pipeline_batches WHERE id=? AND scope=? AND status='routed'",
+                                      (key, data['scope'])).fetchone()
+        if not producer:
+            return None
+        frames = _frames(store.path, producer, require_complete=True)
+        if verified is not None and key == head:
+            head_frames = frames
+        for frame in frames:
+            block = frame['messages']
+            overlap = [m['id'] for m in block if ids[0] <= m['id'] <= ids[-1]]
+            if not any(i in expected and expected[i][0] == key for i in overlap):
+                continue
+            if (overlap != ids[bisect_left(ids, block[0]['id']):bisect_right(ids, block[-1]['id'])]
+                    or len(p.routing_blocks(block, policy['max_input_chars'])) != 1):
+                return None
+            for unit in p.dialogue_units(block):
+                included = [m['id'] in expected for m in unit]
+                if not p.dialogue_unit_is_complete(unit) or (any(included) and not all(included)):
+                    return None
+            for m, assignment in zip(block, frame['assignments']):
+                raw_id = m['id']
+                if raw_id in expected:
+                    if expected[raw_id] != (key, _message_key(m), encode(assignment)):
+                        return None
+                    ends[raw_id] = block[-1]['id']
+    if ends.keys() != expected.keys():
+        return None
+    # A contiguous suffix must belong to the crossing frame. Gaps, overlapping
+    # producers or an input wholly inside a future frame give no safe prefix.
+    bounds = [ends[i] for i in ids]
+    if bounds != sorted(bounds) or bounds[-1] <= ids[-1]:
+        return None
+    cut = next(i for i, end in enumerate(bounds) if end > ids[-1])
+    if not cut or bounds[cut-1] != ids[cut-1] or bounds[cut] != bounds[-1]:
+        return None
+    if not any(unit[-1]['id'] == ids[cut-1] for unit in p.dialogue_units(messages)):
+        return None
+    prefix = messages[:cut]
+    if len(p.routing_blocks(prefix, policy['max_input_chars'])) != 1:
+        return None
+    keep = set(ids[:cut])
+    stable = [m for m in data['messages'] if m['id'] in keep]
+    if not stable:
+        return None
+    # Only the head producer is likely to contain pre-routing candidates.
+    # Share its stronger proof inside new_batch's write transaction, never
+    # with the later cached_route_result check or a subsequent batch.
+    if verified is not None and store.conn.in_transaction:
+        verified[head] = head_frames
+    return {'routing_messages': prefix, 'messages': stable,
+            'parked': [m for m in data['parked'] if m['id'] in keep],
+            'aligned_route_end': ids[cut-1]}
+
+
+def range_hold(detail):
+    """An upgrade wraps the original diagnosis, without authorizing an old job."""
+    if not isinstance(detail, dict):
+        return False
+    if detail.get('repair_kind') == 'runtime_contract':
+        detail = detail.get('previous_result')
+    return (isinstance(detail, dict) and detail.get('status') == 'needs_repair'
+            and not detail.get('repair_kind') and detail.get('reason') == RANGE_ERROR)
+
+
+def realign_held_batch(store, batch, policy):
+    """Manual Continue only. Replace an untouched range hold under the caller's write lock."""
+    from . import pipeline as p
+    previous = json.loads(batch['result_json'] or '{}')
+    if batch['status'] != 'needs_repair' or not batch['id'].startswith('pipeline:') or not range_hold(previous):
+        return None
+    data = json.loads(batch['input_json'])
+    plain = {'scope', 'source', 'contract', 'runtime_revision', 'day', 'settlement_watermark', 'input_policy',
+             'messages', 'routing_messages', 'parked', 'recent', 'tracks', 'next_track_ordinal', 'routing_evidence_error'}
+    if (set(data) - plain or data.get('contract') != p.CONTRACT or data.get('scope') != batch['scope']
+            or not data.get('runtime_revision') or not _same_scope(data, data.get('messages', []))
+            or data.get('source') != data['messages'][0]['source']
+            or data.get('parked') != [] or data.get('messages') != data.get('routing_messages')
+            or store.conn.execute('SELECT 1 FROM pipeline_jobs WHERE batch_id=?', (batch['id'],)).fetchone()):
+        return None
+    pending = store.conn.execute("""SELECT * FROM pipeline_pending_materials WHERE batch_id=? AND scope=?
+        AND status='open' AND kind='unrouted'""", (batch['id'], batch['scope'])).fetchone()
+    # A separately frozen successor could overtake the released suffix.
+    if not pending or store.conn.execute('SELECT 1 FROM pipeline_batches WHERE scope=? AND id<>? '
+            'AND status IN ('+p.UNFINISHED+')', (batch['scope'], batch['id'])).fetchone():
+        return None
+    try:
+        if json.loads(pending['resolved_event_ids_json']):
+            return None
+        head, _, routing, _ = _recovery_scope(store, batch['id'])
+        if json.loads(pending['source_ids_json']) != [m['id'] for m in routing]:
+            return None
+        originals = store.conn.execute('SELECT * FROM raw_events WHERE id IN '
+            '(SELECT value FROM json_each(?)) ORDER BY id', (pending['source_ids_json'],))
+        if [p.task_message(row) for row in originals] != routing:
+            return None
+        aligned = aligned_prefix(store, data, policy)
+        if not aligned:
+            return None
+        # This is a new, cache-only plan. No unfinished task, historical
+        # execution policy, prose or version is migrated across the upgrade.
+        first = routing[0]
+        fresh = dict(aligned, contract=p.CONTRACT, runtime_revision=p.runtime_revision(), input_policy=policy,
+                     scope=batch['scope'], source=first['source'], day=data['day'],
+                     settlement_watermark=data['settlement_watermark'], tracks=[],
+                     recent=p._recent_context(store.conn, first), next_track_ordinal=tracks.next_ordinal(
+                         batch['scope'], [{'track_id': r[0]} for r in store.conn.execute('SELECT id FROM pipeline_tracks')]),
+                     queue_order=head['queue_order'], pending_previous_batch_id=batch['id'])
+        if not p.cached_route_result(store.path, fresh):
+            return None
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None  # Keep the existing hold and all its reservations.
+    replacement = 'pipeline:' + digest(encode(fresh))
+    audit = {'status': 'superseded_repair', 'recovery_action': 'align_route_frames',
+             'replacement_batch_id': replacement, 'previous_result': previous,
+             'aligned_route_end': fresh['aligned_route_end'], 'checked_at': now()}
+    store.conn.execute('INSERT INTO pipeline_batches(id,scope,input_json) VALUES (?,?,?)',
+                       (replacement, batch['scope'], encode(fresh)))
+    store.conn.execute("UPDATE pipeline_batches SET status='superseded_repair',result_json=? WHERE id=?",
+                       (encode(audit), batch['id']))
+    store.conn.execute("UPDATE pipeline_pending_materials SET status='resolved_rebuilt',updated_at=? WHERE id=?",
+                       (now(), pending['id']))
+    return dict(store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (replacement,)).fetchone())
 
 
 def assert_downstream_snapshot(database, batch, data):
@@ -357,10 +570,11 @@ def _assert_pending_unreferenced(conn, batch_id, pending_id):
     # A shared Track can expose this reservation to Curators in other sessions.
     if conn.execute(f"""SELECT 1 FROM pipeline_batches b JOIN pipeline_jobs j ON j.batch_id=b.id
             WHERE b.id<>? AND {_resumable_batch_sql()}
-            AND j.role LIKE 'event_curator:%' AND j.output_json IS NOT NULL AND
-            (json_extract(j.output_json,'$.context_request.pending_material_id')=?
+            AND j.role LIKE 'event_curator:%' AND
+            (json_extract(j.request_json,'$.component.pending_material_read.id')=?
+             OR json_extract(j.output_json,'$.context_request.pending_material_id')=?
              OR ? IN (SELECT value FROM json_each(j.output_json,'$.adopt_pending_material_ids'))) LIMIT 1""",
-            (batch_id, pending_id, pending_id)).fetchone():
+            (batch_id, pending_id, pending_id, pending_id)).fetchone():
         raise Conflict('其他批次已读取这份待办，请先完成该批次')
 
 
@@ -370,15 +584,18 @@ def _settled_in_routing(conn, routing):
         AND raw_id IN (SELECT value FROM json_each(?))""", (encode([m['id'] for m in routing]),))}
 
 
-def _recovery_scope(store, batch_id, *, allow_settled_siblings=False, check_pending=False):
+def _recovery_scope(store, batch_id, *, allow_settled_siblings=False, check_pending=False, deferred_skip=False):
     from . import pipeline as p
     if not isinstance(batch_id, str) or not batch_id:
         raise ValueError('请选择需要处理的批次')
     batch = store.conn.execute('SELECT rowid AS queue_order,* FROM pipeline_batches WHERE id=?', (batch_id,)).fetchone()
-    if batch is None or batch['status'] not in RECOVERABLE:
+    deferred = deferred_skip and batch is not None and batch['status'] == 'done'
+    if not deferred and (batch is None or batch['status'] not in RECOVERABLE):
         raise Conflict('此批已不处于待处理状态，请刷新后确认')
     data = json.loads(batch['input_json'])
     from . import pipeline_groups as groups
+    if deferred:
+        _check_deferred(store, batch, data)
     allowed_reservations=[batch_id]
     if data.get('isolated_groups'):
         data,active,_=groups.parent_recovery_data(store,batch_id)
@@ -429,7 +646,9 @@ def _recovery_scope(store, batch_id, *, allow_settled_siblings=False, check_pend
 def _pending_skip_scope(store, batch_id):
     """A retained todo can outlive some or all of its original settlement."""
     from . import pipeline as p
-    row = store.conn.execute("""SELECT b.*,pm.scope AS pending_scope,pm.source_ids_json,pm.id AS pending_id
+    from .pipeline_pending import resume_requires_replan
+    row = store.conn.execute("""SELECT b.*,pm.scope AS pending_scope,pm.source_ids_json,pm.id AS pending_id,
+        pm.status AS pending_status,pm.kind
         FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id
         WHERE pm.batch_id=? AND pm.status IN ('open','running')""", (batch_id,)).fetchone()
     if row is None:
@@ -456,6 +675,10 @@ def _pending_skip_scope(store, batch_id):
         raise Conflict('分组待办已有处理记录，请先核对原分组')
     ids = json.loads(row['source_ids_json'])
     selected = set(ids)
+    if not processed and resume_requires_replan(store.conn, {
+            'batch_id': batch_id, 'batch_status': row['status'], 'kind': row['kind'], 'status': row['pending_status']},
+            data, selected):
+        return None  # Fully deferred cuts must pass deferred validation, never ordinary skip.
     frozen = {m['id']: m for m in routing}
     if (not selected or len(ids) != len(selected) or len(owned) != len(stable)
             or len(frozen) != len(routing) or not selected.issubset(owned & frozen.keys())
@@ -591,6 +814,59 @@ def _recovery_chunks(data, max_chars):
     return result
 
 
+def _check_independent(store, pending_id, batch, data, stable, sources):
+    from . import pipeline as p
+    # Another unfinished group can publish routes for its entire frozen frame,
+    # even for messages it does not own. A Curator can also have read a pending
+    # item from a different session through a shared Track.
+    _assert_pending_unreferenced(store.conn, batch['id'], pending_id)
+    parent = data.get('isolation_parent') if batch['status'] != 'done' else None
+    if store.conn.execute(f"""SELECT 1 FROM pipeline_batches b,
+            json_each(coalesce(json_extract(b.input_json,'$.routing_messages'),json_extract(b.input_json,'$.messages'))) m
+            WHERE b.scope=? AND b.id NOT IN (?,?) AND {_resumable_batch_sql()}
+            AND json_extract(m.value,'$.id') IN (SELECT value FROM json_each(?)) LIMIT 1""",
+            (batch['scope'], batch['id'], parent or '', sources)).fetchone():
+        raise Conflict('另一个未完成的批次也在使用这些原话，请先处理该批次')
+    frozen = {m['id']: m for m in data['routing_messages']}
+    if any(_message_key(frozen[m['id']]) != _message_key(m) for m in stable):
+        raise Conflict('待办原话内容与归线记录不一致')
+    for raw in store.conn.execute('SELECT * FROM raw_events WHERE id IN (SELECT value FROM json_each(?))', (sources,)):
+        if p.task_message(raw)['metadata'] != frozen[raw['id']].get('metadata', {}):
+            raise Conflict('待办原话的对话信息已变化')
+
+
+def _check_deferred(store, batch, data):
+    from . import pipeline as p, pipeline_pending as pending
+    row = store.conn.execute("""SELECT pm.*, b.status AS batch_status, b.scope AS batch_scope, b.result_json
+        FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id WHERE b.id=?""",
+        (batch['id'],)).fetchone()
+    ids = json.loads(row['source_ids_json']) if row else []
+    if (not row or not pending.resume_requires_replan(store.conn, row, data, set(ids))
+            or not pending.deferred_skip_candidate(store.conn, row, data, ids)
+            or set(ids) != {m['id'] for c in data.get('components', []) for m in c['messages']}
+            or not pending.accepted_cut(store.conn, batch['id'], data, ids)
+            or data.get('scope') != batch['scope'] or data.get('contract') != p.CONTRACT
+            or not data.get('routing_messages') or data.get('routing_evidence_error')):
+        raise Conflict('仅可跳过仍由本待办完整持有的全部暂缓原话')
+    try:
+        assert_downstream_snapshot(store.path, batch, data)
+        routed = p.validate_routing_result(data, data.get('routing_result'))
+        if not recover_cached_routes(store.path, data, routed['assignments']):
+            raise Conflict('无法核实归线历史')
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Conflict('归线记录已变化，请刷新后核对') from exc
+    frozen = {m['id']: m for m in data['routing_messages']}
+    if (len(frozen) != len(data['routing_messages']) or not set(ids) <= frozen.keys()
+            or any(m.get('metadata', {}) != frozen[m['id']].get('metadata', {}) for m in data['messages'])):
+        raise Conflict('暂缓原话与归线记录不一致')
+    _check_independent(store, row['id'], batch, data, data['messages'], row['source_ids_json'])
+    expected = {a['source_message_id']: encode(a) for a in routed['assignments']}
+    actual = dict(store.conn.execute("""SELECT raw_id,route_json FROM pipeline_routes
+        WHERE raw_id IN (SELECT value FROM json_each(?))""", (encode(list(frozen)),)))
+    if expected != actual:
+        raise Conflict('归线记录与暂缓原话不一致')
+
+
 def _ignore_units(store, pending_id, batch, data, stable):
     """A pending item may exclude only complete exchanges it owns in full."""
     from . import pipeline as p
@@ -605,21 +881,7 @@ def _ignore_units(store, pending_id, batch, data, stable):
     if (data.get('contract') != p.CONTRACT or data.get('routing_evidence_error')
             or 'No bounded historical pre-routing Track frame:' in json.loads(batch['result_json'] or '{}').get('reason','')):
         raise Conflict('此批需要先确认重建归线历史')
-    # Another unfinished group can publish routes for its entire frozen frame,
-    # even for messages it does not own. A Curator can also have read a pending
-    # item from a different session through a shared Track.
-    _assert_pending_unreferenced(store.conn, batch['id'], pending_id)
-    if store.conn.execute(f"""SELECT 1 FROM pipeline_batches b, json_each(b.input_json,'$.routing_messages') m
-            WHERE b.scope=? AND b.id NOT IN (?,?) AND {_resumable_batch_sql()}
-            AND json_extract(m.value,'$.id') IN (SELECT value FROM json_each(?)) LIMIT 1""",
-            (batch['scope'], batch['id'], data.get('isolation_parent') or '', row[0])).fetchone():
-        raise Conflict('另一个未完成的批次也在使用这些原话，请先处理该批次')
-    frozen = {m['id']: m for m in data['routing_messages']}
-    if any(_message_key(frozen[m['id']]) != _message_key(m) for m in stable):
-        raise Conflict('待办原话内容与归线记录不一致')
-    for raw in store.conn.execute('SELECT * FROM raw_events WHERE id IN (SELECT value FROM json_each(?))', (row[0],)):
-        if p.task_message(raw)['metadata'] != frozen[raw['id']].get('metadata', {}):
-            raise Conflict('待办原话的对话信息已变化')
+    _check_independent(store, pending_id, batch, data, stable, row[0])
     # Isolated children keep their siblings in the original Router frame.
     # Never offer half an exchange or a parked tail as an independent choice.
     units = []
@@ -652,14 +914,22 @@ def recovery_preview(database, batch_id, max_input_chars=None, *, action=None):
     if not isinstance(batch_id, str) or not batch_id:
         raise ValueError('请选择需要处理的批次')
     with Store(database, read_only=True) as store, store.transaction():
+        scope = _pending_skip_scope(store, batch_id) if action == 'skip' else None
+        if scope is None:
+            batch, data, routing, stable = _recovery_scope(store, batch_id, check_pending=True,
+                allow_settled_siblings=action == 'skip', deferred_skip=max_input_chars is None)
+            if batch['status'] == 'done':
+                return {'batch_id': batch_id, 'scope': batch['scope'], 'originals': len(stable),
+                        'original_chars': sum(len(m['content']) for m in stable),
+                        'skipped_originals': len(stable), 'already_processed': 0,
+                        'can_rebatch': False, 'deferred_revision': _deferred_revision(store, batch)}
         if action == 'skip':
-            scope = _pending_skip_scope(store, batch_id)
             if scope is not None:
                 batch, messages, remaining = scope
                 count = len(remaining)
                 revision = _skip_revision(store, batch, messages, remaining)
             else:
-                batch, _, _, messages = _recovery_scope(store, batch_id, allow_settled_siblings=True, check_pending=True)
+                messages = stable
                 count = len(messages)
                 revision = _skip_revision(store, batch, messages, {m['id'] for m in messages})
             return {'batch_id': batch_id, 'scope': batch['scope'], 'originals': len(messages),
@@ -667,7 +937,6 @@ def recovery_preview(database, batch_id, max_input_chars=None, *, action=None):
                     'already_processed': len(messages)-count, 'skipped_originals': count,
                     'first_at': min(m['created_at'] for m in messages), 'last_at': max(m['created_at'] for m in messages),
                     'can_rebatch': False, 'skip_revision': revision}
-        batch, data, routing, stable = _recovery_scope(store, batch_id, check_pending=True)
         chars = sum(len(m['content']) for m in stable)
         if max_input_chars is None:
             max_input_chars = max(2000, min(10000, chars//2))
@@ -681,7 +950,29 @@ def recovery_preview(database, batch_id, max_input_chars=None, *, action=None):
                 'oversized_batches': sum(size > max_input_chars for size in sizes), 'can_rebatch': len(chunks) > 1}
 
 
-async def recover_batch(database, batch_id, action, confirm, max_input_chars=None, *, skip_revision=None):
+def _deferred_revision(store, batch):
+    row = store.conn.execute('SELECT * FROM pipeline_pending_materials WHERE batch_id=?', (batch['id'],)).fetchone()
+    return digest(encode([dict(row), batch['input_json'], batch['result_json']]))
+
+
+def _skip_deferred(store, batch_id, revision):
+    # Keep the published Router producer, including any parked tail, intact.
+    batch, data, _, owned = _recovery_scope(store, batch_id, deferred_skip=True)
+    if batch['status'] != 'done' or revision != _deferred_revision(store, batch):
+        raise Conflict('待办已变化，请重新预览')
+    ids = [m['id'] for m in owned]
+    store.conn.executemany("INSERT INTO raw_processing VALUES (?,?,'manual_skip')", [(i, batch_id) for i in ids])
+    result = json.loads(batch['result_json'])
+    result.update(pending=len(data.get('parked', [])), deferred=0, retained_materials=False,
+                  skipped=len(ids), processed_originals=len(ids),
+                  deferred_skip={'confirmed_at': now(), 'source_message_ids': ids, 'previous_result': dict(result)})
+    store.conn.execute('UPDATE pipeline_batches SET result_json=? WHERE id=?', (encode(result), batch_id))
+    store.conn.execute("""UPDATE pipeline_pending_materials SET status='resolved_skipped',updated_at=?
+                          WHERE batch_id=? AND status='open'""", (now(), batch_id))
+    return {'status': 'skipped_batch', 'batch_id': batch_id, 'skipped_originals': len(ids), 'deferred_skip': True}
+
+
+async def recover_batch(database, batch_id, action, confirm, max_input_chars=None, *, skip_revision=None, deferred_revision=None):
     from ..work_tasks import execute
     expected = {'skip': 'SKIP_PIPELINE_BATCH', 'rebatch': 'REBATCH_PIPELINE_BATCH'}
     if action not in expected or confirm != expected[action]:
@@ -689,6 +980,11 @@ async def recover_batch(database, batch_id, action, confirm, max_input_chars=Non
     if action == 'rebatch' and (type(max_input_chars) is not int or not 2000 <= max_input_chars <= 100000):
         raise ValueError('每批原话字符上限须为 2000 至 100000 的整数')
     async def operation():
+        if action == 'skip' and deferred_revision is not None:
+            if skip_revision is not None:
+                raise Conflict('跳过凭据不一致，请重新预览')
+            with Store(database) as store, store.transaction(immediate=True):
+                return _skip_deferred(store, batch_id, deferred_revision)
         return _rebuild(database, batch_id, recovery_action=action, max_input_chars=max_input_chars,
                         skip_revision=skip_revision)
     return await execute(database, 'pipeline', operation)

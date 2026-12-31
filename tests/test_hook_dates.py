@@ -1,10 +1,58 @@
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from serein.api.gateway import routes
 from serein.recall.rendering import render
+
+
+@pytest.mark.parametrize('hook,enabled,simulation,has_settings,hit,expect_time', [
+    ('0', True, False, True, True, False),
+    ('1', False, False, True, True, False),
+    ('1', True, False, True, True, True),
+    ('1', True, False, True, False, True),
+    ('1', True, True, True, True, False),
+    ('1', True, False, False, True, False),
+])
+def test_hook_current_time(monkeypatch, hook, enabled, simulation, has_settings, hit, expect_time):
+    monkeypatch.setenv('SEREIN_ENABLE_CODEX_HOOK', hook)
+    reads = []
+
+    def settings(database):
+        reads.append(database)
+        return {'features': {'current_time': enabled}, 'clock': {'timezone': 'Asia/Tokyo'}}
+
+    monkeypatch.setattr('serein.deployment.read_settings', settings)
+    cards = [{'id': 'a'}] if hit else []
+    refs = ['event:a'] if hit else []
+    result = {'cards': cards, 'selected_refs': refs, 'context': 'x' * 300 if hit else '',
+              'preferences': [{'id': 'pref'}] if hit else []}
+    services = SimpleNamespace(recall=lambda *args, **kwargs: result)
+    if has_settings:
+        services._settings = SimpleNamespace(database='fixture')
+    app = FastAPI()
+    app.include_router(routes(services, []))
+    with TestClient(app) as client:
+        response = client.post('/api/hook/recall', json={
+            'query': '今天', 'simulation': simulation, 'max_context_chars': 160})
+    assert response.status_code == 200
+    data = response.json()
+    assert reads == (['fixture'] if hook == '1' and not simulation and has_settings else [])
+    assert data['cards'] == data['notes'] == cards
+    assert data['recalled_ids'] == refs and data['preferences'] == result['preferences']
+    assert data['injected'] is False
+    context = data['additional_context']
+    if hit:
+        assert 'x' * 160 + '...\n[/Serein Gateway Full Recall]' in context
+    if expect_time:
+        prefix = '[/Serein Gateway Full Recall]\n\n' if hit else ''
+        assert prefix + '<serein_current_time>\nSerein current date and time: ' in context
+        assert '+09:00 (Asia/Tokyo)' in context
+        assert context.endswith('\n</serein_current_time>')
+    else:
+        assert '<serein_current_time>' not in context
 
 
 def rendered(kind, metadata):

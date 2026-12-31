@@ -73,7 +73,8 @@ def read_arc_picks(reader, arc_key, picks, *, with_evidence=False):
                       for p in dict.fromkeys(picks)]}
 
 
-def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', delivered_menu_keys=()):
+def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', delivered_menu_keys=(),
+           related_candidates=None):
     by_owner, menus = _arcs(reader, hits) if reader else ({}, {})
     cards, parts, used = [], [], {}
     for hit in hits:
@@ -144,6 +145,8 @@ def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', deliver
         parts.append('需要绑定原文时，用 read_memory(identifier=Event或Scene记忆ID, with_evidence=True) 一次读取正文及全部当前有效证据。')
     context = '\n\n'.join(parts)
     return {'cards': cards, 'context': context,
+            # Relationship candidates are metadata only, never injected as selected memories.
+            **({'related_candidates': related_candidates} if related_candidates is not None else {}),
             'additional_context': GatewayService._render_hook_recall_additional_context(cards),
             'full_additional_context': GatewayService._render_hook_recall_full_additional_context(context),
             'menus_included': included, 'menus_suppressed': suppressed, 'menu_fingerprints': fingerprints,

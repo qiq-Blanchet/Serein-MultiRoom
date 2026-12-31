@@ -20,6 +20,7 @@ let resolution,ignoreUnits;
 const item={id:17,batch_id:'synthetic',status:'open',kind:'writing',reason:'Synthetic writer failure',summary:'Book club',originals:2,original_chars:100,can_skip:true,
   locator:{source:'synthetic',session_id:'book-chat',first_at:'2025-01-01T00:00:00Z',last_at:'2025-01-01T00:01:00Z',first_raw_id:101,last_raw_id:102,preview:'FIRST_SNIPPET',longest_message:{id:102,role:'assistant',chars:2000}},
   resolved_event_ids:[],last_attempt:{role:'event_writer:0:0',error:'Synthetic error',output_chars:20}};
+let deferred=false;
 globalThis.fetch=async(url,options={})=>{
   requests.push({url,body:options.body?JSON.parse(options.body):null});let result;
   if(url.endsWith('/pending/17'))result={id:17,batch_id:'synthetic',resolution,messages:[{id:101,role:'user',content:'SYNTHETIC_ORIGINAL'},
@@ -31,7 +32,7 @@ globalThis.fetch=async(url,options={})=>{
   else if(url.endsWith('/status')&&statusError)return {ok:false,json:async()=>({detail:statusError})};
   else if(url.endsWith('/status')&&staleStatus)result={pending_materials:[item,{...item,id:18,batch_id:'other'}]};
   else if(url.endsWith('/status'))result={pending_materials:[{...item,status:skipped?'resolved_skipped':'resolved',resolved_event_ids:skipped?[]:['event-synthetic']}]};
-  else if(url.endsWith('/recovery-preview')){if(previewWait)await previewWait;if(previewError)return {ok:false,json:async()=>({detail:previewError})};result={pending_id:17,batch_id:'synthetic',originals:2,original_chars:100,max_input_chars:5000,batches:2,oversized_batches:0,can_rebatch:true,skip_revision:'synthetic-revision',...(alreadyProcessed?{already_processed:2,skipped_originals:0}: {})};}
+  else if(url.endsWith('/recovery-preview')){if(previewWait)await previewWait;if(previewError)return {ok:false,json:async()=>({detail:previewError})};result={pending_id:17,batch_id:'synthetic',originals:2,original_chars:100,max_input_chars:5000,batches:2,oversized_batches:0,can_rebatch:true,...(deferred?{deferred_revision:'checked'}:{skip_revision:'synthetic-revision'}),...(alreadyProcessed?{already_processed:2,skipped_originals:0}: {})};}
   else if(url.endsWith('/rebatch'))result={status:'rebatched'};
   else if(url.endsWith('/skip-batch')){if(skipError)return {ok:false,json:async()=>({detail:skipError})};skipped=true;result={status:'skipped_batch',skipped_originals:alreadyProcessed?0:2,...(alreadyProcessed?{already_processed:2}:{})};}
   else throw new Error('Unexpected request '+url);
@@ -290,4 +291,34 @@ test('a deferred batch can continue and gives immediate feedback while the reque
   }
   assert.deepEqual(requests[0].body,{pending_id:17,replan:false});
   assert.match(document.body.textContent,/event-synthetic/);
+});
+
+test('one deferred exchange can be skipped without launching the next task',async()=>{
+  deferred=true;
+  try{
+    await render('idle',[],{...item,batch_status:'done',resume_requires_replan:true,last_attempt:null});
+    await click('跳过本批，保留原话');
+    assert.match(document.body.textContent,/不会调用模型/);
+    await click('取消');
+    assert(!requests.some(r=>r.url.endsWith('/skip-batch')));
+    await click('跳过本批，保留原话');await click('确认仅跳过本批');
+    assert.deepEqual(requests.map(r=>r.url.split('/').pop()),['recovery-preview','recovery-preview','skip-batch','status']);
+    assert.deepEqual(requests[2].body,{batch_id:'synthetic',confirm:'SKIP_PIPELINE_BATCH',deferred_revision:'checked'});
+    assert(!button('跳过本批，保留原话'));
+  }finally{deferred=false;}
+});
+
+test('a stale deferred row cannot confirm an ordinary skip',async()=>{
+  await render('idle',[],{...item,batch_status:'done',resume_requires_replan:true});
+  await click('跳过本批，保留原话');
+  assert.match(document.body.textContent,/待办状态已变化/);
+  assert(!button('确认仅跳过本批'));
+});
+
+test('settled originals in a completed cut still use the ordinary skip revision',async()=>{
+  await render('idle',[],{...item,batch_status:'done',resume_requires_replan:true,deferred_skip:false});
+  alreadyProcessed=true;
+  await click('跳过本批，保留原话');await click('确认仅跳过本批');
+  assert.deepEqual(requests.find(r=>r.url.endsWith('/skip-batch')).body,{batch_id:'synthetic',confirm:'SKIP_PIPELINE_BATCH',skip_revision:'synthetic-revision'});
+  assert.match(document.body.textContent,/2 条原话已有处理记录/);
 });

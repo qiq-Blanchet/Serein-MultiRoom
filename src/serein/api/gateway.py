@@ -30,6 +30,8 @@ def routes(services,auth):
 
     @router.post('/api/hook/recall')
     def recall(body: dict):
+        from ..optional_integrations import codex_hook_enabled
+
         query=str(body.get('query') or body.get('message') or body.get('prompt') or '').strip()
         if not query:raise HTTPException(400,'query is required')
         simulation=str(body.get('simulation') or '').lower() in ('true','1','yes')
@@ -59,6 +61,17 @@ def routes(services,auth):
             result = surface(result, Preferences(services._settings.database).match(query))
         cards=result['cards']
         context=GatewayService._clip_text(result['context'],max(160,min(12000,int(body.get('max_context_chars',4200)))))
+        recall_block = GatewayService._render_hook_recall_full_additional_context(context)
+        additional_context = recall_block
+        if codex_hook_enabled() and not simulation and getattr(services, '_settings', None) is not None:
+            from ..deployment import read_settings
+            from .chat import current_time_context
+
+            state = read_settings(services._settings.database)
+            if state['features'].get('current_time'):
+                clock = current_time_context(state['clock']['timezone'])
+                time_block = f'<serein_current_time>\n{clock}\n</serein_current_time>'
+                additional_context = f'{recall_block}\n\n{time_block}' if recall_block else time_block
         route=result.get('routing',{})
         semantic={'called':True,'route':route.get('route',''),'route_action':route.get('action','recall'),
             'recall_ablation':{'mode':ablation,'authored_cues_enabled':ablation!='without_cues',
@@ -72,7 +85,7 @@ def routes(services,auth):
         return {'ok':True,'query':query,'session_id':str(body.get('session_id') or 'hook'),
             'cards':cards,'notes':cards,'recalled_ids':result['selected_refs'],
             'preferences':result.get('preferences',[]),
-            'additional_context':GatewayService._render_hook_recall_full_additional_context(context),
+            'additional_context':additional_context,
             'debug':{'mode':'full_gateway','semantic_recall_debug':semantic,'typed_event_scene_live':typed,
                      'recalled_bucket_ids':result['selected_refs'],'records_injections':False},'injected':False}
 
